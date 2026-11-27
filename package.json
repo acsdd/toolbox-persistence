@@ -1,0 +1,23 @@
+{
+  "name": "toolbox-persistence",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SQL Server persistence for the Toolbox suite: context memory, ledgers, usage budgets, tasks and an outbox.",
+  "type": "module",
+  "main": "src/store.mjs",
+  "exports": {
+    ".": "./src/store.mjs",
+    "./sql-adapter": "./src/sql-adapter.mjs",
+    "./migrations": "./src/migrations.mjs",
+    "./outbox": "./src/outbox.mjs",
+    "./safe-json": "./src/safe-json.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "test:integration": "node --test test/integration.test.mjs",
+    "rehearse": "node scripts/rehearse-migrations.mjs"
+  }
+}
