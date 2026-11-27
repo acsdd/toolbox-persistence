@@ -50,6 +50,29 @@ test('memory writes reject secret-like content before reaching SQL', async () =>
   await store.close()
 })
 
+test('a failing best-effort write keeps its own error code when another write succeeds alongside it', async () => {
+  const adapter = fakeAdapter(async (name) => {
+    if (name === 'agent.RecordToolExecution') {
+      throw Object.assign(new Error('SQL write failed'), { code: 'SQL_18456' })
+    }
+    return { resultSets: [], output: {} }
+  })
+  const store = await readyStore(adapter)
+  const startedUtc = new Date().toISOString()
+
+  const failed = store.recordToolExecution({
+    executionId: 'exec-race', tool: 'system_stats', source: 'mcp', status: 'error', startedUtc, durationMs: 1
+  })
+  const succeeded = store.recordRouteRequest({
+    routeId: 'route-race', publicModel: 'model-a', upstreamModel: 'model-a', startedUtc
+  })
+  const [failure, success] = await Promise.all([failed, succeeded])
+
+  assert.deepEqual(failure, { persisted: false, errorCode: 'SQL_18456' })
+  assert.deepEqual(success, { persisted: true, routeId: 'route-race' })
+  await store.close()
+})
+
 test('tool ledger stores identifiers digests and safe metadata but never arguments or results', async () => {
   const adapter = fakeAdapter(() => ({ resultSets: [[{ ExecutionId: 'exec-1' }]], output: {} }))
   const store = await readyStore(adapter)

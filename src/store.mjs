@@ -37,10 +37,16 @@ function utc(value, label) {
   return new Date(result).toISOString()
 }
 
-function digest(value, label, optional = false) {
+function digest(value, label, { optional = false } = {}) {
   if (value === undefined && optional) return null
   if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) throw new Error(`${label} must be a SHA-256 digest`)
   return value
+}
+
+function errorCodeText(value) {
+  const code = text(value, 'error code', 64)
+  if (!ERROR_CODE.test(code)) throw new Error('Error code is invalid')
+  return code
 }
 
 function metadataJson(value) {
@@ -48,6 +54,11 @@ function metadataJson(value) {
 }
 
 const EMBEDDING_DIMENSIONS = 1024
+const CONTEXT_CATEGORIES = ['fact', 'decision', 'task-context', 'environment-resource', 'note', 'reference']
+const EXECUTION_SOURCES = ['mcp', 'router', 'desktop']
+const EXECUTION_STATUSES = ['ok', 'error', 'denied', 'cancelled']
+const SETTLEMENT_STATUSES = ['ok', 'error', 'cancelled']
+const ROUTE_STATUSES = ['ok', 'error', 'cancelled', 'rate_limited', 'budget_exceeded']
 
 function errorCode(error) {
   return typeof error?.code === 'string' && ERROR_CODE.test(error.code) ? error.code : 'PERSISTENCE_ERROR'
@@ -82,17 +93,21 @@ export function createPersistence(options = {}) {
     if (!initialized) throw new Error('Persistence is not initialized')
   }
 
+  // Every call reports its outcome as { ok, result, errorCode } so a best-effort
+  // caller learns why it failed without reading shared state: a concurrent
+  // successful call must not be able to clear the code of a failing one.
   async function invoke(name, parameters, { bestEffort = false } = {}) {
     requireReady()
     try {
       const result = await adapter.call(name, parameters)
       lastErrorCode = null
-      return result
+      return { ok: true, result }
     } catch (error) {
-      lastErrorCode = errorCode(error)
+      const code = errorCode(error)
+      lastErrorCode = code
       if (bestEffort) {
-        logger.warn?.(JSON.stringify({ event: 'persistence_degraded', code: lastErrorCode, operation: name }))
-        return null
+        logger.warn?.(JSON.stringify({ event: 'persistence_degraded', code, operation: name }))
+        return { ok: false, result: null, errorCode: code }
       }
       throw error
     }
@@ -113,68 +128,69 @@ export function createPersistence(options = {}) {
     },
 
     async putContext({ scope: itemScope, key, category = 'fact', content, metadata } = {}) {
-      const result = await invoke('agent.UpsertContext', {
+      const { result } = await invoke('agent.UpsertContext', {
         Scope: scope(itemScope),
         ItemKey: identifier(key, 'context key'),
-        Category: enumeration(category, 'context category', ['fact', 'decision', 'task-context', 'environment-resource', 'note', 'reference']),
+        Category: enumeration(category, 'context category', CONTEXT_CATEGORIES),
         Content: assertSafeText(content, 'context content', { maxLength: 8_000 }),
         Metadata: metadataJson(metadata)
       })
-      return { created: result.output.Created === true }
+      return { created: result.output?.Created === true }
     },
 
     async searchContext({ scope: itemScope, query, category, limit = 20 } = {}) {
-      const result = await invoke('agent.SearchContext', {
+      const { result } = await invoke('agent.SearchContext', {
         Scope: scope(itemScope),
         Query: text(query, 'search query', 200),
-        Category: category ? enumeration(category, 'context category', ['fact', 'decision', 'task-context', 'environment-resource', 'note', 'reference']) : null,
+        Category: category ? enumeration(category, 'context category', CONTEXT_CATEGORIES) : null,
         Limit: integer(limit, 'result limit', 1, 50)
       })
-      return result.resultSets[0] ?? []
+      return result.resultSets?.[0] ?? []
     },
 
     async getContext({ scope: itemScope, key } = {}) {
-      const result = await invoke('agent.GetContext', {
+      const { result } = await invoke('agent.GetContext', {
         Scope: scope(itemScope),
         ItemKey: identifier(key, 'context key')
       })
-      return result.resultSets[0]?.[0] ?? null
+      return result.resultSets?.[0]?.[0] ?? null
     },
 
     async deleteContext({ scope: itemScope, key } = {}) {
-      const result = await invoke('agent.DeleteContext', {
+      const { result } = await invoke('agent.DeleteContext', {
         Scope: scope(itemScope),
         ItemKey: identifier(key, 'context key')
       })
-      return { deleted: result.output.Deleted === true }
+      return { deleted: result.output?.Deleted === true }
     },
 
     async recordToolExecution({
       executionId, tool, source = 'mcp', status = 'ok', startedUtc, durationMs = 0,
       resultBytes = 0, argumentsSha256, errorCode: toolErrorCode, metadata
     } = {}) {
-      const result = await invoke('agent.RecordToolExecution', {
+      const outcome = await invoke('agent.RecordToolExecution', {
         ExecutionId: identifier(executionId, 'execution id'),
         Scope: scope(),
         ToolName: identifier(tool, 'tool name'),
-        Source: enumeration(source, 'execution source', ['mcp', 'router', 'desktop']),
-        Status: enumeration(status, 'execution status', ['ok', 'error', 'denied', 'cancelled']),
+        Source: enumeration(source, 'execution source', EXECUTION_SOURCES),
+        Status: enumeration(status, 'execution status', EXECUTION_STATUSES),
         StartedUtc: utc(startedUtc, 'start time'),
         DurationMs: integer(durationMs, 'duration', 0, 86_400_000),
         ResultBytes: integer(resultBytes, 'result bytes', 0, 1_000_000_000),
-        ArgumentsSha256: digest(argumentsSha256, 'arguments digest', true),
-        ErrorCode: toolErrorCode ? enumeration(toolErrorCode, 'error code', [toolErrorCode]) && text(toolErrorCode, 'error code', 64) : null,
+        ArgumentsSha256: digest(argumentsSha256, 'arguments digest', { optional: true }),
+        ErrorCode: toolErrorCode ? errorCodeText(toolErrorCode) : null,
         Metadata: metadataJson(metadata)
       }, { bestEffort: true })
-      if (!result) return { persisted: false, errorCode: lastErrorCode }
-      return { executionId: result.resultSets[0]?.[0]?.ExecutionId ?? executionId, persisted: true }
+      if (!outcome.ok) return { persisted: false, errorCode: outcome.errorCode }
+      const row = outcome.result.resultSets?.[0]?.[0]
+      return { executionId: row?.ExecutionId ?? executionId, persisted: true }
     },
 
     async configureUsagePolicy({
       limitKey, window = 'day', maxRequests = 120, maxTokens = 1_000_000, maxCostMicros,
       inputCostMicrosPerMillion = 0, outputCostMicrosPerMillion = 0, enabled = true, metadata
     } = {}) {
-      const result = await invoke('agent.ConfigureUsagePolicy', {
+      await invoke('agent.ConfigureUsagePolicy', {
         Scope: scope(),
         LimitKey: identifier(limitKey, 'limit key'),
         WindowKind: enumeration(window, 'usage window', ['minute', 'hour', 'day']),
@@ -190,7 +206,7 @@ export function createPersistence(options = {}) {
     },
 
     async reserveUsage({ routeId, limitKey, windowStartUtc, estimatedPromptTokens = 0, estimatedCompletionTokens = 0 } = {}) {
-      const result = await invoke('agent.ReserveUsage', {
+      const { result } = await invoke('agent.ReserveUsage', {
         RouteId: identifier(routeId, 'route id'),
         Scope: scope(),
         LimitKey: identifier(limitKey, 'limit key'),
@@ -198,7 +214,7 @@ export function createPersistence(options = {}) {
         EstimatedPromptTokens: integer(estimatedPromptTokens, 'estimated prompt tokens', 0, 100_000_000),
         EstimatedCompletionTokens: integer(estimatedCompletionTokens, 'estimated completion tokens', 0, 100_000_000)
       })
-      const row = result.resultSets[0]?.[0] ?? {}
+      const row = result.resultSets?.[0]?.[0] ?? {}
       return {
         allowed: Boolean(row.Allowed),
         reason: row.Reason ?? 'RESERVED',
@@ -212,17 +228,17 @@ export function createPersistence(options = {}) {
     async settleUsage({ routeId, promptTokens = 0, completionTokens = 0, totalTokens, status = 'ok' } = {}) {
       const prompt = integer(promptTokens, 'prompt tokens', 0, 100_000_000)
       const completion = integer(completionTokens, 'completion tokens', 0, 100_000_000)
-      const result = await invoke('agent.SettleUsage', {
+      const outcome = await invoke('agent.SettleUsage', {
         RouteId: identifier(routeId, 'route id'),
         PromptTokens: prompt,
         CompletionTokens: completion,
         TotalTokens: integer(totalTokens ?? prompt + completion, 'total tokens', 0, 200_000_000),
-        Status: enumeration(status, 'route status', ['ok', 'error', 'cancelled'])
+        Status: enumeration(status, 'route status', SETTLEMENT_STATUSES)
       }, { bestEffort: true })
-      if (!result) return { settled: false, errorCode: lastErrorCode, refundMicros: 0 }
+      if (!outcome.ok) return { settled: false, errorCode: outcome.errorCode, refundMicros: 0 }
       return {
-        settled: result.output.Settled === true,
-        refundMicros: integer(result.output.RefundMicros ?? 0, 'refund', 0, 1_000_000_000_000)
+        settled: outcome.result.output?.Settled === true,
+        refundMicros: integer(outcome.result.output?.RefundMicros ?? 0, 'refund', 0, 1_000_000_000_000)
       }
     },
 
@@ -243,13 +259,13 @@ export function createPersistence(options = {}) {
           failureCode: entry.failureCode ?? null
         })
       })
-      const result = await invoke('agent.RecordRouteRequest', {
+      const outcome = await invoke('agent.RecordRouteRequest', {
         RouteId: identifier(routeId, 'route id'),
         Scope: scope(),
         PublicModel: identifier(publicModel, 'public model'),
         UpstreamModel: identifier(upstreamModel, 'upstream model'),
         Stream: Boolean(stream),
-        Status: enumeration(status, 'route status', ['ok', 'error', 'cancelled', 'rate_limited', 'budget_exceeded']),
+        Status: enumeration(status, 'route status', ROUTE_STATUSES),
         FailureCode: failureCode ? text(failureCode, 'failure code', 64) : null,
         StartedUtc: utc(startedUtc, 'start time'),
         DurationMs: integer(durationMs, 'duration', 0, 86_400_000),
@@ -262,21 +278,21 @@ export function createPersistence(options = {}) {
         Attempts: JSON.stringify(safeAttempts),
         Metadata: metadataJson(metadata)
       }, { bestEffort: true })
-      return result ? { persisted: true, routeId } : { persisted: false, errorCode: lastErrorCode }
+      return outcome.ok ? { persisted: true, routeId } : { persisted: false, errorCode: outcome.errorCode }
     },
 
     async startTask({ taskKey, title, metadata } = {}) {
-      const result = await invoke('agent.StartTask', {
+      const { result } = await invoke('agent.StartTask', {
         TaskKey: identifier(taskKey, 'task key'),
         Scope: scope(),
         Title: safeSummary(title, 500),
         Metadata: metadataJson(metadata)
       })
-      return { taskKey, created: result.output.Created === true }
+      return { taskKey, created: result.output?.Created === true }
     },
 
     async checkpointTask({ taskKey, checkpointKey, status = 'in_progress', summary, metadata } = {}) {
-      const result = await invoke('agent.CheckpointTask', {
+      await invoke('agent.CheckpointTask', {
         TaskKey: identifier(taskKey, 'task key'),
         CheckpointKey: identifier(checkpointKey, 'checkpoint key'),
         Status: enumeration(status, 'task status', ['pending', 'in_progress', 'blocked', 'completed', 'failed', 'cancelled']),
@@ -291,7 +307,7 @@ export function createPersistence(options = {}) {
     } = {}, { bestEffort = false } = {}) {
       const state = enumeration(decision, 'approval decision', ['requested', 'approved', 'denied', 'expired'])
       if (state !== 'requested' && (!decider || !decidedUtc)) throw new Error('A decided approval requires a decider and decision time')
-      const result = await invoke('agent.RecordApproval', {
+      const outcome = await invoke('agent.RecordApproval', {
         ApprovalId: identifier(approvalId, 'approval id'),
         TaskKey: taskKey ? identifier(taskKey, 'task key') : null,
         Scope: scope(),
@@ -303,24 +319,29 @@ export function createPersistence(options = {}) {
         Reason: reason ? safeSummary(reason, 1_000) : null,
         Metadata: metadataJson(metadata)
       }, { bestEffort })
-      return result ? { approvalId, recorded: true } : { approvalId, recorded: false, errorCode: lastErrorCode }
+      if (!outcome.ok) return { approvalId, recorded: false, errorCode: outcome.errorCode }
+      return { approvalId, recorded: true }
     },
 
     async recordContractSnapshot({
       component, contractVersion = 1, toolCount = 0, digest: contractDigest,
       status = 'valid', drift = null, metadata
     } = {}) {
-      const result = await invoke('agent.RecordContractSnapshot', {
+      const outcome = await invoke('agent.RecordContractSnapshot', {
         Scope: scope(),
         Component: identifier(component, 'contract component'),
         ContractVersion: integer(contractVersion, 'contract version', 1, 1_000_000),
         ToolCount: integer(toolCount, 'tool count', 0, 10_000),
-        Digest: digest(contractDigest, 'contract digest', status === 'unavailable'),
+        Digest: digest(contractDigest, 'contract digest', { optional: status === 'unavailable' }),
         Status: enumeration(status, 'contract status', ['valid', 'unavailable', 'invalid', 'drift']),
         Drift: drift ? JSON.stringify(safeMetadata(drift)) : null,
         Metadata: metadataJson(metadata)
       }, { bestEffort: true })
-      return result ? { snapshotId: result.resultSets[0]?.[0]?.SnapshotId ?? null, recorded: true } : { snapshotId: null, recorded: false, errorCode: lastErrorCode }
+      if (!outcome.ok) return { snapshotId: null, recorded: false, errorCode: outcome.errorCode }
+      return {
+        snapshotId: outcome.result.resultSets?.[0]?.[0]?.SnapshotId ?? null,
+        recorded: true
+      }
     },
 
     async recordAsset({ assetKey, kind, name, version, sha256, sizeBytes = 0, relativePath, metadata } = {}) {
@@ -380,7 +401,7 @@ export function createPersistence(options = {}) {
       evidenceKey, app: releaseApp = app, version: releaseVersion = version, environment,
       contractDigest, status = 'verified', testSummary, compatibility, artifactHashes, metadata
     } = {}) {
-      const result = await invoke('agent.RecordReleaseEvidence', {
+      const { result } = await invoke('agent.RecordReleaseEvidence', {
         EvidenceKey: identifier(evidenceKey, 'evidence key'),
         Scope: scope(),
         App: identifier(releaseApp, 'application'),
@@ -393,27 +414,27 @@ export function createPersistence(options = {}) {
         ArtifactHashes: JSON.stringify(safeMetadata(artifactHashes ?? {})),
         Metadata: metadataJson(metadata)
       })
-      return { evidenceKey, recorded: true, evidenceId: result.resultSets[0]?.[0]?.EvidenceId ?? null }
+      return { evidenceKey, recorded: true, evidenceId: result.resultSets?.[0]?.[0]?.EvidenceId ?? null }
     },
 
     async enqueueOutbox({ eventKey, eventType, payload, availableUtc } = {}) {
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Outbox payload must be an object')
-      const result = await invoke('agent.EnqueueOutbox', {
+      const { result } = await invoke('agent.EnqueueOutbox', {
         Scope: scope(),
         EventKey: identifier(eventKey, 'event key'),
         EventType: identifier(eventType, 'event type'),
         PayloadJson: JSON.stringify(safeMetadata(payload)),
         AvailableUtc: availableUtc ? utc(availableUtc, 'available time') : null
       })
-      return { eventId: result.output.EventId ?? result.resultSets[0]?.[0]?.EventId ?? null, enqueued: true }
+      return { eventId: result.output?.EventId ?? result.resultSets?.[0]?.[0]?.EventId ?? null, enqueued: true }
     },
 
     async claimOutbox({ owner, batchSize = 20 } = {}) {
-      const result = await invoke('agent.ClaimOutbox', {
+      const { result } = await invoke('agent.ClaimOutbox', {
         Owner: identifier(owner, 'lease owner'),
         BatchSize: integer(batchSize, 'batch size', 1, 100)
       })
-      return result.resultSets[0] ?? []
+      return result.resultSets?.[0] ?? []
     },
 
     async completeOutbox({ eventId, owner } = {}) {
@@ -425,12 +446,10 @@ export function createPersistence(options = {}) {
     },
 
     async failOutbox({ eventId, owner, errorCode: failureCode = 'OUTBOX_HANDLER_FAILED', deadLetter = false } = {}) {
-      const code = text(failureCode, 'failure code', 64)
-      if (!ERROR_CODE.test(code)) throw new Error('Failure code is invalid')
       await invoke('agent.FailOutbox', {
         EventId: integer(eventId, 'event id', 1),
         Owner: identifier(owner, 'lease owner'),
-        ErrorCode: code,
+        ErrorCode: errorCodeText(failureCode),
         DeadLetter: Boolean(deadLetter)
       })
       return { eventId, failed: true, deadLetter: Boolean(deadLetter) }
@@ -452,28 +471,28 @@ export function createPersistence(options = {}) {
 
     async searchContextByVector({ scope: itemScope, model, embedding, limit = 10 } = {}) {
       const values = embeddingVector(embedding)
-      const result = await invoke('agent.SearchContextByVector', {
+      const { result } = await invoke('agent.SearchContextByVector', {
         Scope: scope(itemScope),
         Model: model ? identifier(model, 'embedding model') : null,
         EmbeddingJson: JSON.stringify(padEmbedding(values)),
         Limit: integer(limit, 'result limit', 1, 50)
       })
-      return result.resultSets[0] ?? []
+      return result.resultSets?.[0] ?? []
     },
 
     async getUsageReport({ limitKey } = {}) {
-      const result = await invoke('agent.GetUsageReport', { LimitKey: limitKey ? identifier(limitKey, 'limit key') : null })
-      return result.resultSets[0] ?? []
+      const { result } = await invoke('agent.GetUsageReport', { LimitKey: limitKey ? identifier(limitKey, 'limit key') : null })
+      return result.resultSets?.[0] ?? []
     },
 
     // A retention of 0 removes every finished row regardless of age; it is meant for tests only.
     async runMaintenance({ usageRetentionDays = 90, telemetryRetentionDays = 180, outboxRetentionDays = 30 } = {}) {
-      const result = await invoke('agent.RunMaintenance', {
+      const { result } = await invoke('agent.RunMaintenance', {
         UsageRetentionDays: integer(usageRetentionDays, 'usage retention days', 0, 3650),
         TelemetryRetentionDays: integer(telemetryRetentionDays, 'telemetry retention days', 0, 3650),
         OutboxRetentionDays: integer(outboxRetentionDays, 'outbox retention days', 0, 3650)
       })
-      return { purgedRows: integer(result.output.PurgedRows ?? 0, 'purged rows') }
+      return { purgedRows: integer(result.output?.PurgedRows ?? 0, 'purged rows') }
     },
 
     status() {
