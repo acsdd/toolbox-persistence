@@ -64,6 +64,15 @@ The approval and release-evidence ledgers are hash-chained at write time. Each r
 
 Verification runs through `agent.verifyledger('approvalledger')` / `agent.verifyledger('releaseevidenceledger')`, exposed as `store.verifyLedger()` and the `verify_ledger` facade tool. It recomputes both chains and reports `brokenat` — the entry id of the first row whose stored digest no longer matches — catching in-place edits and deletions, including a deleted middle row. One honest limit: a writer with database access who rewrites a row and re-chains every row after it defeats the chain; it proves internal consistency, not immunity to a full rewrite.
 
+## Backup
+
+```bash
+node tools/db-backup.mjs [--dest DIR] [--keep N]
+node tools/db-restore.mjs --file PATH [--database NAME]
+```
+
+The backup writes a plain SQL dump (with `--no-owner --no-privileges`) to `DIR/toolboxcontext-YYYYMMDDTHHMMSSZ.sql`, records its name in `DIR/latest.txt`, and deletes all but the newest `keep` dumps (default destination `C:/!Projects/Backups/toolbox-db` — deliberately outside the repo, since a repo-local backup dies with `git clean -fdx`). The restore target must exist and be empty of the dump's objects; restores fail closed on the first error. A backup is manual — nothing schedules it yet, and nothing here claims otherwise. The engine handle (`tools/db-server.cjs` in the parent repo) also accepts `node tools/db-server.cjs backup`, which shells to the same script.
+
 ## Rehearsal on a second instance
 
 ```bat
