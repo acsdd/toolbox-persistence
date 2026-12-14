@@ -44,7 +44,7 @@ test('store initializes against live PostgreSQL and records migrations', { skip,
   const status = store.status()
   assert.equal(status.ready, true)
   // store.status() exposes the adapter's status object under `transport`.
-  assert.equal(status.transport.transport, 'psql-per-query')
+  assert.equal(status.transport.transport, 'psql-per-query-jsonrows')
   assert.equal(status.transport.database, 'toolboxcontext')
   assert.ok(status.migrations.length >= 8, `expected at least 8 recorded migrations, got ${status.migrations.length}`)
   // init() is idempotent: a second run re-applies migrations without error.
@@ -78,7 +78,7 @@ test('usage reserve and settle cycle', { skip, timeout: 120_000 }, async (t) => 
   const limitKey = `it-${RUN}-budget`
 
   await store.configureUsagePolicy({
-    limitKey, window: 'hour', maxRequests: 10, maxTokens: 100_000, maxCostMicros: 2_000_000,
+    limitKey, window: 'hour', maxRequests: 10, maxTokens: 100_000_000, maxCostMicros: 200_000_000,
     inputCostMicrosPerMillion: 1_000_000, outputCostMicrosPerMillion: 0
   })
 
@@ -114,9 +114,10 @@ test('outbox enqueue, claim and complete', { skip, timeout: 120_000 }, async (t)
 
   // claimoutbox has no scope filter and claims globally, so filter to this run's event.
   const claimed = (await store.claimOutbox({ owner: `it-${RUN}-worker` })).filter((event) => event.eventkey === eventKey)
+  // JSON-rows keep PostgreSQL's types: eventid and attempts arrive as numbers, not text.
   assert.equal(claimed.length, 1)
-  assert.equal(claimed[0].eventid, String(queued.eventId))
-  assert.equal(claimed[0].attempts, '1')
+  assert.equal(claimed[0].eventid, queued.eventId)
+  assert.equal(claimed[0].attempts, 1)
   assert.equal(claimed[0].eventtype, 'it/complete')
 
   assert.deepEqual(await store.completeOutbox({ eventId: queued.eventId, owner: `it-${RUN}-worker` }), { eventId: queued.eventId, completed: true })

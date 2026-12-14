@@ -39,6 +39,18 @@ export async function loadMigrations(directory = SQL_DIRECTORY) {
 }
 
 export async function runMigrations(adapter, options = {}) {
+  try {
+    return await applyMigrations(adapter, options)
+  } catch (error) {
+    // Two concurrent sweeps collide on catalog tuples (CREATE SCHEMA / CREATE TABLE IF NOT
+    // EXISTS) and PostgreSQL raises 'tuple concurrently updated'. Every migration is
+    // idempotent, so one retry after the loser's locks clear is safe and sufficient.
+    if (!/tuple concurrently updated/i.test(String(error.message))) throw error
+    return await applyMigrations(adapter, options)
+  }
+}
+
+async function applyMigrations(adapter, options = {}) {
   const migrations = await loadMigrations(options.directory)
   const appliedBy = assertSafeText(options.appliedBy ?? 'toolbox', 'migration actor', { maxLength: 128 })
 

@@ -102,45 +102,6 @@ BEGIN
   -- The latest checkpoint decides the task status; tasks are matched by key alone because checkpoints carry no scope.
   UPDATE agent.tasks SET status = checkpointtask.status, updatedutc = NOW() WHERE tasks.taskkey = checkpointtask.taskkey;
 END $$ LANGUAGE plpgsql;
-
--- RecordApproval: upsert an approval (decided approvals are final)
--- Parameter order follows the store's positional call contract (commit 6c9e780):
--- ApprovalId, TaskKey, Scope, ToolName, Decision, RequestedUtc, DecidedUtc, Decider, Reason, Metadata.
--- The reorder changes the argument type sequence, so the pre-reorder overload must be dropped:
--- CREATE OR REPLACE would otherwise leave both overloads and make calls ambiguous.
-DROP FUNCTION IF EXISTS agent.recordapproval(
-  TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TEXT, TIMESTAMPTZ, TEXT, TEXT, TEXT
-);
-CREATE OR REPLACE FUNCTION agent.recordapproval(
-  approvalid TEXT, taskkey TEXT, scope TEXT, toolname TEXT, decision TEXT,
-  requestedutc TIMESTAMPTZ, decidedutc TIMESTAMPTZ DEFAULT NULL,
-  decider TEXT DEFAULT NULL, reason TEXT DEFAULT NULL, metadata TEXT DEFAULT NULL
-) RETURNS VOID AS $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM agent.approvals
-             WHERE approvals.scope = recordapproval.scope AND approvals.approvalid = recordapproval.approvalid) THEN
-    UPDATE agent.approvals
-    SET toolname = recordapproval.toolname,
-        taskkey = COALESCE(recordapproval.taskkey, approvals.taskkey),
-        -- A decided approval is final: a later request for the same id cannot reopen it.
-        decision = CASE WHEN approvals.decision <> 'requested' AND recordapproval.decision = 'requested' THEN approvals.decision ELSE recordapproval.decision END,
-        decidedutc = CASE WHEN approvals.decision <> 'requested' AND recordapproval.decision = 'requested' THEN approvals.decidedutc ELSE recordapproval.decidedutc END,
-        decider = CASE WHEN approvals.decision <> 'requested' AND recordapproval.decision = 'requested' THEN approvals.decider ELSE recordapproval.decider END,
-        reason = CASE WHEN approvals.decision <> 'requested' AND recordapproval.decision = 'requested' THEN approvals.reason ELSE recordapproval.reason END,
-        metadata = CASE WHEN recordapproval.metadata IS NOT NULL THEN recordapproval.metadata::jsonb ELSE NULL END,
-        updatedutc = NOW()
-    WHERE approvals.scope = recordapproval.scope AND approvals.approvalid = recordapproval.approvalid;
-  ELSE
-    INSERT INTO agent.approvals
-      (scope, approvalid, taskkey, toolname, decision, requestedutc, decidedutc, decider, reason, metadata)
-    VALUES
-      (recordapproval.scope, recordapproval.approvalid, recordapproval.taskkey, recordapproval.toolname,
-       recordapproval.decision, recordapproval.requestedutc, recordapproval.decidedutc, recordapproval.decider,
-       recordapproval.reason,
-       CASE WHEN recordapproval.metadata IS NOT NULL THEN recordapproval.metadata::jsonb ELSE NULL END);
-  END IF;
-END $$ LANGUAGE plpgsql;
-
 -- EnqueueOutbox: insert or find an outbox event, returns eventid
 CREATE OR REPLACE FUNCTION agent.enqueueoutbox(
   scope TEXT, eventkey TEXT, eventtype TEXT, payloadjson TEXT,

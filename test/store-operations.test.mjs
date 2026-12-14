@@ -78,7 +78,7 @@ test('vector search sends the padded query with an optional model filter', async
 })
 
 test('usage report returns the live rows for one limit or for all limits', async () => {
-  const rows = [{ Scope: 'router/local', LimitKey: 'default', GrantedRequests: 3, RefusedRequests: 1, ActualCostMicros: 1200 }]
+  const rows = [{ scope: 'router/local', limitkey: 'default', grantedrequests: 3, refusedrequests: 1, actualcostmicros: 1200 }]
   const adapter = fakeAdapter({ resultSets: [rows], output: {} })
   const store = await ready(adapter)
   assert.deepEqual(await store.getUsageReport(), rows)
@@ -91,7 +91,7 @@ test('usage report returns the live rows for one limit or for all limits', async
 })
 
 test('maintenance passes retention days and reports how many rows it removed', async () => {
-  const adapter = fakeAdapter({ resultSets: [[]], output: { PurgedRows: 42 } })
+  const adapter = fakeAdapter({ resultSets: [[]], output: { runmaintenance: 42 } })
   const store = await ready(adapter)
   const result = await store.runMaintenance({ usageRetentionDays: 30, telemetryRetentionDays: 60, outboxRetentionDays: 7 })
   const { name, parameters } = adapter.calls.at(-1)

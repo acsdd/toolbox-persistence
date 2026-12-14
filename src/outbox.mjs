@@ -32,18 +32,22 @@ export function createOutboxDispatcher({
       }
       for (const event of Array.isArray(events) ? events : []) {
         if (!started) return
-        if (!event || !Number.isSafeInteger(event.EventId) || typeof event.EventType !== 'string') {
+        // The psql adapter hands every column over as lowercase text: coerce the id (and
+        // attempts at use sites) into numbers so validation and the complete/fail calls
+        // receive typed values.
+        const eventId = Number(event?.eventid)
+        if (!event || !Number.isSafeInteger(eventId) || eventId < 1 || typeof event.eventtype !== 'string') {
           logger.warn?.(JSON.stringify({ event: 'outbox_invalid_event' }))
           continue
         }
         try {
           await handler(event)
-          await store.completeOutbox({ eventId: event.EventId, owner: worker })
+          await store.completeOutbox({ eventId, owner: worker })
         } catch (error) {
           const code = safeCode(error, 'OUTBOX_HANDLER_FAILED')
-          const deadLetter = Number(event.Attempts) >= maxAttempts
+          const deadLetter = Number(event.attempts) >= maxAttempts
           try {
-            await store.failOutbox({ eventId: event.EventId, owner: worker, errorCode: code, deadLetter })
+            await store.failOutbox({ eventId, owner: worker, errorCode: code, deadLetter })
           } catch (failure) {
             logger.warn?.(JSON.stringify({ event: 'outbox_retry_failed', code: safeCode(failure) }))
           }

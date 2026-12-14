@@ -9,7 +9,8 @@ function fakeAdapter() {
     async init() {}, async close() {}, async script() {},
     async call(name, parameters) {
       calls.push({ name, parameters })
-      return { resultSets: [[{ SnapshotId: 1, ConfigHash: 'b'.repeat(64), EvidenceKey: parameters.EvidenceKey ?? null }]], output: {} }
+      // PostgreSQL reports lowercase columns; a scalar function's single column is named after it.
+      return { resultSets: [[{ recordcontractsnapshot: 1, confighash: 'b'.repeat(64), evidencekey: parameters.EvidenceKey ?? null }]], output: {} }
     },
     status: () => ({ available: true })
   }

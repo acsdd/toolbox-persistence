@@ -36,7 +36,7 @@ test('usage policies persist non-secret request token and cost limits', async ()
 
 test('atomic reservation reports business denial without weakening SQL enforcement', async () => {
   const adapter = fakeAdapter({
-    resultSets: [[{ Allowed: 0, Reason: 'REQUEST_LIMIT', ReservedTokens: 0, ReservedCostMicros: 0, RemainingRequests: 0, RemainingTokens: 800 }]],
+    resultSets: [[{ allowed: 0, reason: 'REQUEST_LIMIT', reservedtokens: 0, reservedcostmicros: 0, remainingrequests: 0, remainingtokens: 800 }]],
     output: {}
   })
   const store = await ready(adapter)
@@ -62,7 +62,7 @@ test('reservation fails closed when durable SQL enforcement is unavailable', asy
 })
 
 test('actual token and cost usage settles a prior reservation idempotently', async () => {
-  const adapter = fakeAdapter({ resultSets: [], output: { Settled: true, RefundMicros: 5 } })
+  const adapter = fakeAdapter({ resultSets: [], output: { settled: true, refundmicros: 5 } })
   const store = await ready(adapter)
   const result = await store.settleUsage({
     routeId: 'route-1', promptTokens: 420, completionTokens: 80, totalTokens: 500, status: 'ok'

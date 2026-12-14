@@ -40,18 +40,18 @@ async function liveStore(scope) {
 
 test('durable context is upserted searched retrieved and deleted through SQL procedures', async () => {
   const adapter = fakeAdapter((name) => {
-    if (name === 'agent.SearchContext') return { resultSets: [[{ ItemKey: 'decision/db', Content: 'Use SQL Server', Score: 1 }]], output: {} }
-    if (name === 'agent.GetContext') return { resultSets: [[{ ItemKey: 'decision/db', Content: 'Use SQL Server' }]], output: {} }
-    if (name === 'agent.DeleteContext') return { resultSets: [], output: { Deleted: true } }
-    return { resultSets: [], output: { Created: true } }
+    if (name === 'agent.SearchContext') return { resultSets: [[{ itemkey: 'decision/db', content: 'Use SQL Server', score: 1 }]], output: {} }
+    if (name === 'agent.GetContext') return { resultSets: [[{ itemkey: 'decision/db', content: 'Use SQL Server' }]], output: {} }
+    if (name === 'agent.DeleteContext') return { resultSets: [], output: { deleted: true } }
+    return { resultSets: [], output: { created: true } }
   })
   const store = await readyStore(adapter)
   const upsert = await store.putContext({ key: 'decision/db', category: 'decision', content: 'Use SQL Server', metadata: { owner: 'local' } })
   assert.equal(upsert.created, true)
   assert.equal(adapter.calls.at(-1).parameters.Metadata, JSON.stringify({ owner: 'local' }))
   const rows = await store.searchContext({ query: 'SQL', limit: 5 })
-  assert.equal(rows[0].ItemKey, 'decision/db')
-  assert.equal((await store.getContext({ key: 'decision/db' })).Content, 'Use SQL Server')
+  assert.equal(rows[0].itemkey, 'decision/db')
+  assert.equal((await store.getContext({ key: 'decision/db' })).content, 'Use SQL Server')
   assert.equal((await store.deleteContext({ key: 'decision/db' })).deleted, true)
   await store.close()
 })

@@ -4,9 +4,11 @@ import { createOutboxDispatcher } from '../src/outbox.mjs'
 import { createPersistence } from '../src/store.mjs'
 
 test('outbox dispatcher leases events processes them sequentially and acknowledges each one', async () => {
+  // Claimed rows arrive with lowercase columns; string fixtures exercise the dispatcher's
+  // Number() coercion even though the live JSON-rows adapter delivers native numbers.
   const events = [
-    { EventId: 1, EventKey: 'evt-1', EventType: 'tool.executed', Attempts: 1, PayloadJson: '{"tool":"system_stats"}' },
-    { EventId: 2, EventKey: 'evt-2', EventType: 'route.completed', Attempts: 1, PayloadJson: '{"routeId":"r1"}' }
+    { eventid: '1', eventkey: 'evt-1', eventtype: 'tool.executed', attempts: '1', payloadjson: '{"tool":"system_stats"}' },
+    { eventid: '2', eventkey: 'evt-2', eventtype: 'route.completed', attempts: '1', payloadjson: '{"routeId":"r1"}' }
   ]
   const completed = []
   const processed = []
@@ -19,7 +21,7 @@ test('outbox dispatcher leases events processes them sequentially and acknowledg
   const dispatcher = createOutboxDispatcher({
     store, owner: 'test-worker', intervalMs: 10,
     async handler(event) {
-      processed.push(event.EventKey)
+      processed.push(event.eventkey)
       await new Promise((resolve) => setTimeout(resolve, 1))
     }
   })
@@ -36,7 +38,7 @@ test('outbox dispatcher records only safe error codes and dead-letters exhausted
   const dispatcher = createOutboxDispatcher({
     owner: 'test-worker', intervalMs: 10, maxAttempts: 3,
     store: {
-      async claimOutbox() { if (claimed) return []; claimed = true; return [{ EventId: 9, EventKey: 'evt-9', EventType: 'audit', Attempts: 3, PayloadJson: '{}' }] },
+      async claimOutbox() { if (claimed) return []; claimed = true; return [{ eventid: '9', eventkey: 'evt-9', eventtype: 'audit', attempts: '3', payloadjson: '{}' }] },
       async completeOutbox() { assert.fail('failed event must not complete') },
       async failOutbox(input) { failures.push(input) }
     },
@@ -58,8 +60,8 @@ test('outbox store methods use idempotent enqueue lease completion and retry pro
     async init() {}, async close() {}, async script() {},
     async call(name, parameters) {
       calls.push({ name, parameters })
-      if (name === 'agent.ClaimOutbox') return { resultSets: [[{ EventId: 1 }]], output: {} }
-      return { resultSets: [], output: { DeadLetter: false } }
+      if (name === 'agent.ClaimOutbox') return { resultSets: [[{ eventid: '1' }]], output: {} }
+      return { resultSets: [], output: {} }
     },
     status: () => ({ available: true })
   }
@@ -67,7 +69,7 @@ test('outbox store methods use idempotent enqueue lease completion and retry pro
   await store.init()
   await store.enqueueOutbox({ eventKey: 'evt/local-1', eventType: 'tool.executed', payload: { tool: 'system_stats', ok: true } })
   const leased = await store.claimOutbox({ owner: 'worker-1', batchSize: 5 })
-  assert.equal(leased[0].EventId, 1)
+  assert.equal(leased[0].eventid, '1')
   await store.completeOutbox({ eventId: 1, owner: 'worker-1' })
   await store.failOutbox({ eventId: 1, owner: 'worker-1', errorCode: 'HANDLER_FAILED', deadLetter: false })
   assert.deepEqual(calls.map((call) => call.name), [
