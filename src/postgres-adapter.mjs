@@ -104,7 +104,9 @@ export function executeSql(config, sql) {
   const dataLines = lines.slice(1).filter(line => !/^\(\d+ rows?\)$/.test(line.trim()))
 
   const rows = parseCsvOutput(dataLines.join('\n'), columns)
-  return { resultSets: [rows], output: {} }
+  // Ruling 1 output bridge: `output` mirrors the old SQL adapter contract and carries the
+  // first row of the first result set as an object ({} when the query returned no rows).
+  return { resultSets: [rows], output: rows.length > 0 ? rows[0] : {} }
 }
 
 export function createPostgresSqlAdapter(config = {}) {
@@ -120,7 +122,9 @@ export function createPostgresSqlAdapter(config = {}) {
     if (closed) throw new Error('Adapter is closed')
     const funcName = mapProcedureName(name)
     const params = Object.values(parameters).map(escapeSqlValue).join(', ')
-    const sql = `SELECT ${funcName}(${params})`
+    // SELECT * FROM expands RETURNS TABLE functions into their declared columns; scalar and
+    // void functions still yield a single column named after the function.
+    const sql = `SELECT * FROM ${funcName}(${params})`
     return executeSql(settings, sql)
   }
 

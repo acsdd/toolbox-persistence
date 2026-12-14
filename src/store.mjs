@@ -1,4 +1,4 @@
-import { createPowerShellSqlAdapter } from './sql-adapter.mjs'
+import { createPostgresSqlAdapter } from './postgres-adapter.mjs'
 import { runMigrations } from './migrations.mjs'
 import { safeMetadata, safeSummary, assertSafeText, stableStringify, hashText } from './safe-json.mjs'
 
@@ -64,6 +64,18 @@ function errorCode(error) {
   return typeof error?.code === 'string' && ERROR_CODE.test(error.code) ? error.code : 'PERSISTENCE_ERROR'
 }
 
+// psql CSV mode renders booleans as 't'/'f' and every value as text, so boolean columns are
+// compared through this helper instead of === true.
+function booleanFlag(value) {
+  return value === true || value === 't' || value === 'true'
+}
+
+function idValue(value) {
+  if (value === null || value === undefined || value === '') return null
+  const number = Number(value)
+  return Number.isSafeInteger(number) ? number : null
+}
+
 function embeddingVector(value) {
   if (!Array.isArray(value) || value.length === 0 || value.length > EMBEDDING_DIMENSIONS
       || !value.every((item) => typeof item === 'number' && Number.isFinite(item))) {
@@ -77,7 +89,7 @@ function padEmbedding(values) {
 }
 
 export function createPersistence(options = {}) {
-  const adapter = options.adapter ?? createPowerShellSqlAdapter(options.sql ?? {})
+  const adapter = options.adapter ?? createPostgresSqlAdapter(options.sql ?? {})
   const app = identifier(options.app ?? 'toolbox', 'application')
   const version = text(options.version ?? '0.0.0', 'application version', 64)
   const defaultScope = identifier(options.scope ?? 'local/toolbox', 'scope')
@@ -135,7 +147,7 @@ export function createPersistence(options = {}) {
         Content: assertSafeText(content, 'context content', { maxLength: 8_000 }),
         Metadata: metadataJson(metadata)
       })
-      return { created: result.output?.Created === true }
+      return { created: booleanFlag(result.output?.created) }
     },
 
     async searchContext({ scope: itemScope, query, category, limit = 20 } = {}) {
@@ -161,7 +173,7 @@ export function createPersistence(options = {}) {
         Scope: scope(itemScope),
         ItemKey: identifier(key, 'context key')
       })
-      return { deleted: result.output?.Deleted === true }
+      return { deleted: booleanFlag(result.output?.deleted) }
     },
 
     async recordToolExecution({
@@ -183,7 +195,8 @@ export function createPersistence(options = {}) {
       }, { bestEffort: true })
       if (!outcome.ok) return { persisted: false, errorCode: outcome.errorCode }
       const row = outcome.result.resultSets?.[0]?.[0]
-      return { executionId: row?.ExecutionId ?? executionId, persisted: true }
+      // agent.recordtoolexecution returns TEXT; a scalar function's result column is named after the function.
+      return { executionId: row?.recordtoolexecution ?? executionId, persisted: true }
     },
 
     async configureUsagePolicy({
@@ -216,12 +229,12 @@ export function createPersistence(options = {}) {
       })
       const row = result.resultSets?.[0]?.[0] ?? {}
       return {
-        allowed: Boolean(row.Allowed),
-        reason: row.Reason ?? 'RESERVED',
-        reservedTokens: integer(row.ReservedTokens ?? 0, 'reserved tokens', 0, 200_000_000),
-        reservedCostMicros: integer(row.ReservedCostMicros ?? 0, 'reserved cost', 0, 1_000_000_000_000),
-        remainingRequests: row.RemainingRequests === null || row.RemainingRequests === undefined ? null : integer(row.RemainingRequests, 'remaining requests', 0, 1_000_000),
-        remainingTokens: row.RemainingTokens === null || row.RemainingTokens === undefined ? null : integer(row.RemainingTokens, 'remaining tokens', 0, 1_000_000_000)
+        allowed: booleanFlag(row.allowed),
+        reason: row.reason ?? 'RESERVED',
+        reservedTokens: integer(row.reservedtokens ?? 0, 'reserved tokens', 0, 200_000_000),
+        reservedCostMicros: integer(row.reservedcostmicros ?? 0, 'reserved cost', 0, 1_000_000_000_000),
+        remainingRequests: row.remainingrequests === null || row.remainingrequests === undefined ? null : integer(row.remainingrequests, 'remaining requests', 0, 1_000_000),
+        remainingTokens: row.remainingtokens === null || row.remainingtokens === undefined ? null : integer(row.remainingtokens, 'remaining tokens', 0, 1_000_000_000)
       }
     },
 
@@ -237,8 +250,8 @@ export function createPersistence(options = {}) {
       }, { bestEffort: true })
       if (!outcome.ok) return { settled: false, errorCode: outcome.errorCode, refundMicros: 0 }
       return {
-        settled: outcome.result.output?.Settled === true,
-        refundMicros: integer(outcome.result.output?.RefundMicros ?? 0, 'refund', 0, 1_000_000_000_000)
+        settled: booleanFlag(outcome.result.output?.settled),
+        refundMicros: integer(outcome.result.output?.refundmicros ?? 0, 'refund', 0, 1_000_000_000_000)
       }
     },
 
@@ -288,7 +301,7 @@ export function createPersistence(options = {}) {
         Title: safeSummary(title, 500),
         Metadata: metadataJson(metadata)
       })
-      return { taskKey, created: result.output?.Created === true }
+      return { taskKey, created: booleanFlag(result.output?.starttask) }
     },
 
     async checkpointTask({ taskKey, checkpointKey, status = 'in_progress', summary, metadata } = {}) {
@@ -309,11 +322,11 @@ export function createPersistence(options = {}) {
       if (state !== 'requested' && (!decider || !decidedUtc)) throw new Error('A decided approval requires a decider and decision time')
       const outcome = await invoke('agent.RecordApproval', {
         ApprovalId: identifier(approvalId, 'approval id'),
-        TaskKey: taskKey ? identifier(taskKey, 'task key') : null,
         Scope: scope(),
         ToolName: identifier(tool, 'tool name'),
         Decision: state,
         RequestedUtc: utc(requestedUtc, 'request time'),
+        TaskKey: taskKey ? identifier(taskKey, 'task key') : null,
         DecidedUtc: decidedUtc ? utc(decidedUtc, 'decision time') : null,
         Decider: decider ? identifier(decider, 'decider') : null,
         Reason: reason ? safeSummary(reason, 1_000) : null,
@@ -339,7 +352,7 @@ export function createPersistence(options = {}) {
       }, { bestEffort: true })
       if (!outcome.ok) return { snapshotId: null, recorded: false, errorCode: outcome.errorCode }
       return {
-        snapshotId: outcome.result.resultSets?.[0]?.[0]?.SnapshotId ?? null,
+        snapshotId: idValue(outcome.result.resultSets?.[0]?.[0]?.recordcontractsnapshot),
         recorded: true
       }
     },
@@ -414,7 +427,7 @@ export function createPersistence(options = {}) {
         ArtifactHashes: JSON.stringify(safeMetadata(artifactHashes ?? {})),
         Metadata: metadataJson(metadata)
       })
-      return { evidenceKey, recorded: true, evidenceId: result.resultSets?.[0]?.[0]?.EvidenceId ?? null }
+      return { evidenceKey, recorded: true, evidenceId: idValue(result.resultSets?.[0]?.[0]?.recordreleaseevidence) }
     },
 
     async enqueueOutbox({ eventKey, eventType, payload, availableUtc } = {}) {
@@ -426,7 +439,7 @@ export function createPersistence(options = {}) {
         PayloadJson: JSON.stringify(safeMetadata(payload)),
         AvailableUtc: availableUtc ? utc(availableUtc, 'available time') : null
       })
-      return { eventId: result.output?.EventId ?? result.resultSets?.[0]?.[0]?.EventId ?? null, enqueued: true }
+      return { eventId: idValue(result.output?.enqueueoutbox ?? result.resultSets?.[0]?.[0]?.enqueueoutbox), enqueued: true }
     },
 
     async claimOutbox({ owner, batchSize = 20 } = {}) {
@@ -473,9 +486,9 @@ export function createPersistence(options = {}) {
       const values = embeddingVector(embedding)
       const { result } = await invoke('agent.SearchContextByVector', {
         Scope: scope(itemScope),
-        Model: model ? identifier(model, 'embedding model') : null,
         EmbeddingJson: JSON.stringify(padEmbedding(values)),
-        Limit: integer(limit, 'result limit', 1, 50)
+        Limit: integer(limit, 'result limit', 1, 50),
+        Model: model ? identifier(model, 'embedding model') : null
       })
       return result.resultSets?.[0] ?? []
     },
@@ -492,7 +505,7 @@ export function createPersistence(options = {}) {
         TelemetryRetentionDays: integer(telemetryRetentionDays, 'telemetry retention days', 0, 3650),
         OutboxRetentionDays: integer(outboxRetentionDays, 'outbox retention days', 0, 3650)
       })
-      return { purgedRows: integer(result.output?.PurgedRows ?? 0, 'purged rows') }
+      return { purgedRows: integer(result.output?.runmaintenance ?? 0, 'purged rows') }
     },
 
     status() {
