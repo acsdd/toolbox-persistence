@@ -69,6 +69,32 @@ export function encodeJsonRowQuery(sql) {
   return `SELECT row_to_json(q)::text AS j FROM (${sql}) q`
 }
 
+export function quoteBindArg(value) {
+  return `'${String(value).replace(/'/g, "''")}'`
+}
+
+// \bind parameter values are strings and cannot carry SQL NULL (the token NULL binds as the
+// string "NULL", and NULLIF($n,'') forces the text type onto typed signatures — both measured).
+// Nulls therefore become bare NULL literals, which keep the function signature's type inference;
+// placeholders renumber over the non-null values only.
+export function buildBoundCall(funcName, parameters) {
+  const values = Object.values(parameters)
+  const placeholders = []
+  const bindValues = []
+  for (const value of values) {
+    if (value === null || value === undefined) {
+      placeholders.push('NULL')
+    } else {
+      placeholders.push(`$${bindValues.length + 1}`)
+      bindValues.push(quoteBindArg(value))
+    }
+  }
+  // The JSON wrapper must be inside the query text, because \bind applies to the whole query line.
+  const query = encodeJsonRowQuery(`SELECT * FROM ${funcName}(${placeholders.join(', ')})`)
+  const bind = bindValues.length > 0 ? ` \\bind ${bindValues.join(' ')} \\g\n` : ' \\g\n'
+  return `${query}${bind}`
+}
+
 export function executeSql(config, sql, options = {}) {
   const exec = options.execImpl ?? spawnSync
   const jsonWrap = options.jsonWrap !== false
@@ -77,11 +103,19 @@ export function executeSql(config, sql, options = {}) {
     '-p', String(config.port),
     '-U', config.user,
     '-d', config.database,
-    '--csv',
-    '-c', jsonWrap ? encodeJsonRowQuery(sql) : sql
+    '--csv'
   ]
+  const spawnOptions = { encoding: 'utf8', timeout: 30000, windowsHide: true }
+  // \bind must follow its query on one psql input line, so bound calls go to stdin (-f -);
+  // everything else fits -c.
+  if (options.raw) {
+    args.push('-f', '-')
+    spawnOptions.input = sql
+  } else {
+    args.push('-c', jsonWrap ? encodeJsonRowQuery(sql) : sql)
+  }
 
-  const result = exec(config.psqlPath, args, { encoding: 'utf8', timeout: 30000, windowsHide: true })
+  const result = exec(config.psqlPath, args, spawnOptions)
   if (result.error) {
     throw new Error(`psql execution failed: ${result.error.message}`)
   }
@@ -91,7 +125,7 @@ export function executeSql(config, sql, options = {}) {
   }
 
   // DDL and multi-statement scripts are not sub-selectable; their result shape is not read.
-  if (!jsonWrap) return { resultSets: [[]], output: {} }
+  if (!jsonWrap && !options.raw) return { resultSets: [[]], output: {} }
 
   const records = parseCsvRecords(result.stdout.replace(/\r\n/g, '\n'))
   const data = records.slice(1)
@@ -117,12 +151,11 @@ export function createPostgresSqlAdapter(config = {}) {
 
   async function call(name, parameters = {}) {
     if (closed) throw new Error('Adapter is closed')
-    const funcName = mapProcedureName(name)
-    const params = Object.values(parameters).map(escapeSqlValue).join(', ')
     // SELECT * FROM expands RETURNS TABLE functions into their declared columns; scalar and
     // void functions still yield a single column named after the function.
-    const sql = `SELECT * FROM ${funcName}(${params})`
-    return executeSql(settings, sql, { execImpl })
+    return executeSql(settings, buildBoundCall(mapProcedureName(name), parameters), {
+      raw: true, execImpl
+    })
   }
 
   async function script(sql) {

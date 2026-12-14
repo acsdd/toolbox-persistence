@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createPostgresSqlAdapter, encodeJsonRowQuery, escapeSqlValue, executeSql, mapProcedureName, normalizePostgresConfig, parseCsvRecords } from '../src/postgres-adapter.mjs'
+import { buildBoundCall, createPostgresSqlAdapter, encodeJsonRowQuery, escapeSqlValue, executeSql, mapProcedureName, normalizePostgresConfig, parseCsvRecords, quoteBindArg } from '../src/postgres-adapter.mjs'
 import { HEADER_ONLY_OUTPUT, JSON_ROW_OUTPUT } from './fixtures/psql-csv.mjs'
 
 test('normalizePostgresConfig defaults to loopback PostgreSQL', () => {
@@ -145,16 +145,41 @@ test('adapter.status returns connection info', () => {
   assert.equal(status.transport, 'psql-per-query-jsonrows')
 })
 
-test('adapter.call threads execImpl into executeSql', async () => {
+test('quoteBindArg single-quotes and doubles embedded quotes', () => {
+  assert.equal(quoteBindArg("O'Brien"), "'O''Brien'")
+  assert.equal(quoteBindArg('a|b'), "'a|b'")
+  assert.equal(quoteBindArg(''), "''")
+})
+
+test('buildBoundCall keeps NULL literals out of the bind list and renumbers placeholders', () => {
+  const line = buildBoundCall('agent.upsertcontext', {
+    Scope: "s'", ItemKey: null, Category: 'fact', Content: undefined, Metadata: null
+  })
+  assert.match(line, /agent\.upsertcontext\(\$1, NULL, \$2, NULL, NULL\)/)
+  assert.match(line, /\\bind 's''' 'fact' \\g/)
+})
+
+test('buildBoundCall omits the bind list when every parameter is null', () => {
+  const line = buildBoundCall('agent.testfn', { A: null, B: undefined })
+  assert.match(line, /agent\.testfn\(NULL, NULL\)/)
+  assert.doesNotMatch(line, /\\bind/)
+  assert.match(line, /\\g/)
+})
+
+test('call binds positional parameters instead of inlining literals', async () => {
   const seen = []
   const execImpl = (command, args, options) => {
-    seen.push({ command, args, options })
+    seen.push({ args, input: options && options.input })
     return { status: 0, stdout: 'j\n"{""created"":true}"\n', stderr: '' }
   }
   const adapter = createPostgresSqlAdapter({ execImpl })
-  const result = await adapter.call('[agent].[UpsertContext]', { Scope: 's' })
-  assert.equal(seen.length, 1)
-  assert.match(seen[0].args[seen[0].args.length - 1], /agent\.upsertcontext\('s'\)/)
+  const result = await adapter.call('[agent].[UpsertContext]', {
+    Scope: "s'", ItemKey: 'k', Category: 'fact', Content: 'c', Metadata: null
+  })
+  assert.equal(seen[0].args.includes('-c'), false, 'bound calls must go through stdin, not -c')
+  assert.equal(seen[0].args[seen[0].args.length - 1], '-', 'bound calls read the script from stdin')
+  assert.match(seen[0].input, /agent\.upsertcontext\(\$1, \$2, \$3, \$4, NULL\)/)
+  assert.match(seen[0].input, /\\bind 's''' 'k' 'fact' 'c' \\g/)
   assert.deepEqual(result.output, { created: true })
 })
 
