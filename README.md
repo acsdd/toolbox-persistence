@@ -1,17 +1,15 @@
 # Toolbox persistence
 
-SQL Server persistence for the Toolbox suite. One store for the things the apps need to remember and prove: context memory, tool and route history, usage budgets, tasks, approvals, release evidence and an outbox.
+PostgreSQL persistence for the Toolbox suite. One store for the things the apps need to remember and prove: context memory, tool and route history, usage budgets, tasks, approvals, release evidence and an outbox.
 
-The transport is a long-lived PowerShell host (`scripts/powershell-sql-host.ps1`) that talks to SQL Server through `System.Data.SqlClient` with Windows authentication. All data access goes through stored procedures in the `agent` schema; the Node side only validates and shapes calls.
+The transport spawns `psql` per query against a local PostgreSQL 16 engine: every data access goes through functions in the `agent` schema with `\bind` parameters, results come back as JSON rows with native types, and any SQL error fails the call (ON_ERROR_STOP) instead of degrading silently. The Node side only validates and shapes calls.
 
 ## Requirements
 
-- Windows with PowerShell 5.1 (the host loads `System.Data`)
-- SQL Server 2016 or newer, Developer or Express is fine
+- PostgreSQL 16 (the vendored portable engine lives outside the git tree; the parent repo's `tools/db-server.cjs` start/stop handle brings it up after a reboot)
 - Node.js 22 or newer
-- `sqlcmd` only for the verification and scheduling scripts
 
-No npm packages are needed; the code uses Node built-ins and PowerShell.
+No npm packages are needed; the code uses Node built-ins and `psql`.
 
 ## Quick start
 
@@ -22,9 +20,9 @@ const store = createPersistence({
   app: 'toolbox-mcp',
   version: '0.9.26',
   scope: 'mcp/local',
-  sql: { server: 'localhost', database: 'ToolboxContext' } // the defaults
+  sql: {} // 127.0.0.1:5432, database toolboxcontext, user vrm — the defaults
 })
-await store.init()            // starts the host and applies pending migrations
+await store.init()            // applies migrations and re-applies idempotently on every start
 await store.putContext({ key: 'project/root', content: 'D:/Projects/toolbox' })
 const results = await store.searchContext({ query: 'project root', limit: 5 })
 await store.close()
@@ -36,27 +34,28 @@ await store.close()
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `sql.server` | `localhost` | Any local instance name, for example `.\\SQLEXPRESS` |
-| `sql.database` | `ToolboxContext` | Must exist; migrations create only the schema |
-| `sql.connectTimeoutSeconds` | `5` | 2–30 |
-| `sql.commandTimeoutSeconds` | `20` | 2–60; also the default request timeout |
+| `sql.host` | `127.0.0.1` | Loopback-only engine |
+| `sql.port` | `5432` | 1–65535 |
+| `sql.database` | `toolboxcontext` | Must exist; migrations create only the schema |
+| `sql.user` | `vrm` | Local superuser, no password over loopback |
+| `sql.psqlPath` | vendored `psql.exe` | Per-query transport binary |
 | `app` / `version` | `toolbox` / `0.0.0` | Recorded as the migration author |
 | `scope` | `local/toolbox` | Default scope for context and telemetry |
 | `migrate` | `true` | Set `false` when another process owns migrations |
-| `adapter` | PowerShell host | Pass a stub for tests |
+| `adapter` | psql per-query adapter | Pass a stub for tests |
 
 ## What it stores
 
-- **Context memory** — keyed items in six categories, text search, and 1024-dimension embeddings with cosine search (`putContextEmbedding`, `searchContextByVector`). Shorter vectors are zero-padded before storage.
+- **Context memory** — keyed items in six categories, text search, and 1024-dimension embeddings with exact cosine search (`putContextEmbedding`, `searchContextByVector`). Shorter vectors are zero-padded before storage, which leaves cosine similarity unchanged.
 - **Tool and route history** — `recordToolExecution` and `recordRouteRequest` for auditing what ran, how long it took and what it cost.
 - **Usage budgets** — policies per route and window, `reserveUsage`/`settleUsage`, plus `getUsageReport` from the daily rollup view.
 - **Work tracking** — tasks and checkpoints, approvals, contract snapshots, assets, configurations and QA fixtures (must be marked `synthetic: true`).
 - **Outbox** — `enqueueOutbox` plus `createOutboxDispatcher` from `src/outbox.mjs` for an at-least-once worker with retries and dead-lettering.
-- **Append-only ledgers** — `agent.ApprovalLedger` and `agent.ReleaseEvidenceLedger` record approvals and release evidence as tamper-evident history.
+- **Append-only ledgers** — `agent.approvalledger` and `agent.releaseevidenceledger` record approvals and release evidence as tamper-evident history.
 
 ## Migrations
 
-Files live in `sql/` and are applied in order, one transaction per file, recorded with a checksum in `agent.SchemaMigrations`. A changed file fails the run instead of being reapplied. Because each migration is a single transaction, `ALTER DATABASE` belongs in a standalone script, not a migration.
+Files live in `sql-postgres/` and are applied in order, one `psql -c` string per file (a single implicit transaction), recorded with a checksum in `agent.schemamigrations`. An already-applied file whose contents changed fails the run instead of being reapplied, and a migration whose checksum matches is skipped only by its recorded row — every file is also idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so re-running a sweep is safe. Because two processes can start at once, the sweep retries once on catalog-tuple conflicts, and each function has exactly one owning migration (the ledger writers live solely in 012), so no sweep window ever exposes a downgraded writer.
 
 ## Ledger verification
 
@@ -73,45 +72,29 @@ node tools/db-restore.mjs --file PATH [--database NAME]
 
 The backup writes a plain SQL dump (with `--no-owner --no-privileges`) to `DIR/toolboxcontext-YYYYMMDDTHHMMSSZ.sql`, records its name in `DIR/latest.txt`, and deletes all but the newest `keep` dumps (default destination `C:/!Projects/Backups/toolbox-db` — deliberately outside the repo, since a repo-local backup dies with `git clean -fdx`). The restore target must exist and be empty of the dump's objects; restores fail closed on the first error. A backup is manual — nothing schedules it yet, and nothing here claims otherwise. The engine handle (`tools/db-server.cjs` in the parent repo) also accepts `node tools/db-server.cjs backup`, which shells to the same script.
 
-## Rehearsal on a second instance
+## Maintenance
 
-```bat
-npm run rehearse -- --server .\SQLEXPRESS
-```
-
-The script creates a timestamped database, runs the migrations against an empty database, applies the ledger script, runs the integration test against it and drops it again. It refuses to touch a database it did not create, and `--keep` leaves the database behind for inspection.
-
-## Scheduled maintenance
-
-```bat
-sqlcmd -S localhost -E -C -b -i scripts\sql-agent-maintenance.sql
-```
-
-This creates (or replaces) the `Toolbox Persistence Maintenance` job: daily at 03:15, running `agent.RunMaintenance` with 90-day usage, 180-day telemetry and 30-day outbox retention. The job only fires while the `SQLSERVERAGENT` service runs; starting that service requires an elevated shell:
-
-```bat
-sc config SQLSERVERAGENT start= auto
-net start SQLSERVERAGENT
-```
+`store.runMaintenance({ usageRetentionDays, telemetryRetentionDays, outboxRetentionDays })` calls `agent.runmaintenance` to purge expired telemetry, settled reservations and delivered outbox rows (defaults 90/180/30 days; 0 removes every finished row regardless of age and is meant for tests). Nothing schedules it — call it from a cron-style runner if you want it periodic.
 
 ## Tests
 
-```bat
-npm test                              :: unit tests, no database needed
-set TOOLBOX_SQL_INTEGRATION=1 && npm run test:integration
+```bash
+npm test                                        # unit tests, no database needed
+TOOLBOX_PG_INTEGRATION=1 npm run test:integration  # opt-in live suite against toolboxcontext
 ```
 
-The integration test defaults to `localhost/ToolboxContext`; `TOOLBOX_SQL_SERVER` and `TOOLBOX_SQL_DATABASE` retarget it, which is how the rehearsal runs it against a disposable database.
+The integration tests default to `127.0.0.1:5432 / toolboxcontext / vrm` and clean up every row they create.
 
 ## Layout
 
 ```
-src/store.mjs        store API over registered procedures
-src/sql-adapter.mjs  PowerShell host transport, config validation, timeouts
-src/migrations.mjs   loader and runner with checksums
-src/outbox.mjs       outbox dispatcher
-src/safe-json.mjs    text guards, stable stringify, hashing
-sql/                 migrations 001-008
-scripts/             SQL host, ledger verification, maintenance job, rehearsal
-test/                unit suite plus the opt-in integration test
+src/store.mjs           store API over agent-schema functions
+src/postgres-adapter.mjs  per-query psql transport, \bind encoding, JSON-row bridge
+src/migrations.mjs      loader and sweep with checksums
+src/outbox.mjs          outbox dispatcher
+src/safe-json.mjs       text guards, stable stringify, hashing
+sql-postgres/           migrations 001-012
+tools/                  db-backup.mjs and db-restore.mjs
+scripts/                facade start and verify helpers
+test/                   unit suite plus the opt-in integration test
 ```
