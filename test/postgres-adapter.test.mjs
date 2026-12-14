@@ -151,6 +151,22 @@ test('quoteBindArg single-quotes and doubles embedded quotes', () => {
   assert.equal(quoteBindArg(''), "''")
 })
 
+test('quoteBindArg escapes backslashes and control characters for the psql-side lexer', () => {
+  assert.equal(quoteBindArg('a\\b'), "'a\\\\b'")
+  assert.equal(quoteBindArg('line1\nline2'), "'line1\\nline2'")
+  assert.equal(quoteBindArg('tab\there'), "'tab\\there'")
+  assert.equal(quoteBindArg("cr\rq'"), "'cr\\rq'''")
+  assert.equal(quoteBindArg("a'\\b\n"), "'a''\\\\b\\n'")
+})
+
+test('buildBoundCall inlines values carrying unescapable control characters', () => {
+  const line = buildBoundCall('agent.upsertcontext', {
+    Scope: 's', ItemKey: 'k', Category: 'fact', Content: 'form\ffeed', Metadata: null
+  })
+  assert.match(line, /agent\.upsertcontext\(\$1, \$2, \$3, 'form\ffeed', NULL\)/)
+  assert.match(line, /\\bind 's' 'k' 'fact' \\g/)
+})
+
 test('buildBoundCall keeps NULL literals out of the bind list and renumbers placeholders', () => {
   const line = buildBoundCall('agent.upsertcontext', {
     Scope: "s'", ItemKey: null, Category: 'fact', Content: undefined, Metadata: null
@@ -188,6 +204,26 @@ test('a value with quotes, pipes and newlines survives one wrapped round trip', 
   const nasty = 'line1\nline2 "quoted" a|b {"k":"v"}'
   const sql = `SELECT ${escapeSqlValue(nasty)}::text AS content`
   const result = executeSql(normalizePostgresConfig({}), sql)
+  assert.equal(result.output.content, nasty)
+})
+
+// Live server required; proves the bind path carries the D1 nastiness that Task 2's
+// newline-free probes missed — a raw newline in a bind value used to silently no-op the call.
+test('a value with quotes, pipes, newlines and backslashes survives the bind path', () => {
+  const nasty = 'line1\nline2 "quoted" a|b {"k":"v"} back\\slash tab\there'
+  const result = executeSql(normalizePostgresConfig({}),
+    `SELECT row_to_json(q)::text AS j FROM (SELECT $1::text AS content) q \\bind ${quoteBindArg(nasty)} \\g`,
+    { raw: true })
+  assert.equal(result.output.content, nasty)
+})
+
+// Live server required; pins the PGCLIENTENCODING ruling: without it psql reads stdin in the
+// Windows codepage and the server rejects the bytes (0x97 measured with an em-dash).
+test('a value with non-ASCII characters survives the bind path', () => {
+  const nasty = 'em—dash 中文 🎉 quotes "q"'
+  const result = executeSql(normalizePostgresConfig({}),
+    `SELECT row_to_json(q)::text AS j FROM (SELECT $1::text AS content) q \\bind ${quoteBindArg(nasty)} \\g`,
+    { raw: true })
   assert.equal(result.output.content, nasty)
 })
 

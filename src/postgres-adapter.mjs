@@ -69,14 +69,29 @@ export function encodeJsonRowQuery(sql) {
   return `SELECT row_to_json(q)::text AS j FROM (${sql}) q`
 }
 
+// \bind values are lexed psql-side, not server-side: the surrounding quotes strip, '' doubles
+// to one quote, and backslash escapes are interpreted by psql itself (measured: \n becomes a
+// real newline, an E'' prefix is not special and stays literal). A raw newline splits the bind
+// line and the call silently no-ops, so control characters are escaped psql-side; a value
+// carrying a control character outside the escapable set is inlined as a server-side literal
+// instead of bound.
+const BIND_UNESCAPABLE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/
+
 export function quoteBindArg(value) {
-  return `'${String(value).replace(/'/g, "''")}'`
+  return `'${String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "''")
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')}'`
 }
 
 // \bind parameter values are strings and cannot carry SQL NULL (the token NULL binds as the
 // string "NULL", and NULLIF($n,'') forces the text type onto typed signatures — both measured).
 // Nulls therefore become bare NULL literals, which keep the function signature's type inference;
-// placeholders renumber over the non-null values only.
+// placeholders renumber over the non-null values only. Values carrying control characters the
+// psql-side lexer cannot represent are inlined as quoted literals (escapeSqlValue), still safe
+// against injection through quote doubling.
 export function buildBoundCall(funcName, parameters) {
   const values = Object.values(parameters)
   const placeholders = []
@@ -84,6 +99,8 @@ export function buildBoundCall(funcName, parameters) {
   for (const value of values) {
     if (value === null || value === undefined) {
       placeholders.push('NULL')
+    } else if (BIND_UNESCAPABLE.test(String(value))) {
+      placeholders.push(escapeSqlValue(value))
     } else {
       placeholders.push(`$${bindValues.length + 1}`)
       bindValues.push(quoteBindArg(value))
@@ -105,7 +122,10 @@ export function executeSql(config, sql, options = {}) {
     '-d', config.database,
     '--csv'
   ]
-  const spawnOptions = { encoding: 'utf8', timeout: 30000, windowsHide: true }
+  // PGCLIENTENCODING must be pinned: without it psql on Windows reads stdin in the legacy
+  // codepage and the server rejects non-ASCII bytes (measured: 0x97 on an em-dash), which
+  // would also corrupt any user content carrying non-ASCII characters.
+  const spawnOptions = { encoding: 'utf8', timeout: 30000, windowsHide: true, env: { ...process.env, PGCLIENTENCODING: 'UTF8' } }
   // \bind must follow its query on one psql input line, so bound calls go to stdin (-f -);
   // everything else fits -c.
   if (options.raw) {
