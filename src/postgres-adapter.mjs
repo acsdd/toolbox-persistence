@@ -36,3 +36,62 @@ export function mapProcedureName(name) {
   }
   return clean
 }
+
+export function parseCsvOutput(output, columns = []) {
+  if (!output.trim()) return []
+
+  const lines = output.trim().split('\n')
+  return lines.map(line => {
+    const values = []
+    let current = ''
+    let inQuotes = false
+
+    for (let i = 0; i < line.length; i++) {
+      const char = line[i]
+      if (char === '"') {
+        inQuotes = !inQuotes
+      } else if (char === '|' && !inQuotes) {
+        values.push(current)
+        current = ''
+      } else {
+        current += char
+      }
+    }
+    values.push(current)
+
+    if (columns.length === 0) return values
+    const row = {}
+    columns.forEach((col, idx) => {
+      row[col] = values[idx] || null
+    })
+    return row
+  })
+}
+
+export function executeSql(config, sql) {
+  const args = [
+    '-h', config.host,
+    '-p', String(config.port),
+    '-U', config.user,
+    '-d', config.database,
+    '--csv', '-t', '-A', '-F', '|',
+    '-c', sql
+  ]
+
+  const result = spawnSync(config.psqlPath, args, {
+    encoding: 'utf8',
+    timeout: 30000,
+    windowsHide: true
+  })
+
+  if (result.error) {
+    throw new Error(`psql execution failed: ${result.error.message}`)
+  }
+
+  if (result.status !== 0) {
+    throw new Error(`psql error (exit ${result.status}): ${result.stderr}`)
+  }
+
+  const rows = parseCsvOutput(result.stdout)
+  return { resultSets: [rows], output: {} }
+}
