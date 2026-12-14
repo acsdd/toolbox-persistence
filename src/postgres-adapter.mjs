@@ -74,7 +74,7 @@ export function executeSql(config, sql) {
     '-p', String(config.port),
     '-U', config.user,
     '-d', config.database,
-    '--csv', '-t', '-A', '-F', '|',
+    '--csv', '-A', '-F', '|',
     '-c', sql
   ]
 
@@ -92,6 +92,58 @@ export function executeSql(config, sql) {
     throw new Error(`psql error (exit ${result.status}): ${result.stderr}`)
   }
 
-  const rows = parseCsvOutput(result.stdout)
+  const lines = result.stdout.replace(/\r\n/g, '\n').trim().split('\n')
+  if (lines.length === 0 || !lines[0].trim()) {
+    return { resultSets: [[]], output: {} }
+  }
+
+  // First line is column headers in CSV mode
+  const columns = lines[0].split('|')
+
+  // Filter out footer lines like "(1 row)" or "(0 rows)"
+  const dataLines = lines.slice(1).filter(line => !/^\(\d+ rows?\)$/.test(line.trim()))
+
+  const rows = parseCsvOutput(dataLines.join('\n'), columns)
   return { resultSets: [rows], output: {} }
+}
+
+export function createPostgresSqlAdapter(config = {}) {
+  const settings = normalizePostgresConfig(config)
+  let closed = false
+
+  async function init() {
+    if (closed) throw new Error('Adapter is closed')
+    // Per-query spawn doesn't need initialization
+  }
+
+  async function call(name, parameters = {}) {
+    if (closed) throw new Error('Adapter is closed')
+    const funcName = mapProcedureName(name)
+    const params = Object.values(parameters).map(escapeSqlValue).join(', ')
+    const sql = `SELECT ${funcName}(${params})`
+    return executeSql(settings, sql)
+  }
+
+  async function script(sql) {
+    if (closed) throw new Error('Adapter is closed')
+    if (typeof sql !== 'string' || !sql.trim()) {
+      throw new Error('SQL script must not be empty')
+    }
+    return executeSql(settings, sql)
+  }
+
+  async function close() {
+    closed = true
+  }
+
+  function status() {
+    return {
+      available: !closed,
+      transport: 'psql-per-query',
+      host: settings.host,
+      database: settings.database
+    }
+  }
+
+  return { init, call, script, close, status }
 }

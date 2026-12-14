@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { escapeSqlValue, executeSql, mapProcedureName, normalizePostgresConfig, parseCsvOutput } from '../src/postgres-adapter.mjs'
+import { createPostgresSqlAdapter, escapeSqlValue, executeSql, mapProcedureName, normalizePostgresConfig, parseCsvOutput } from '../src/postgres-adapter.mjs'
 
 test('normalizePostgresConfig defaults to loopback PostgreSQL', () => {
   const config = normalizePostgresConfig({})
@@ -78,4 +78,31 @@ test('executeSql spawns psql and returns resultSets', () => {
   assert.throws(() => {
     executeSql(config, 'SELECT 1')
   }, /psql|ENOENT|spawn/i)
+})
+
+test('createPostgresSqlAdapter returns expected interface', () => {
+  const adapter = createPostgresSqlAdapter({})
+  assert.equal(typeof adapter.init, 'function')
+  assert.equal(typeof adapter.call, 'function')
+  assert.equal(typeof adapter.script, 'function')
+  assert.equal(typeof adapter.close, 'function')
+  assert.equal(typeof adapter.status, 'function')
+})
+
+test('adapter.status returns connection info', () => {
+  const adapter = createPostgresSqlAdapter({ host: 'localhost', database: 'testdb' })
+  const status = adapter.status()
+  assert.equal(status.host, 'localhost')
+  assert.equal(status.database, 'testdb')
+  assert.equal(status.transport, 'psql-per-query')
+})
+
+test('adapter executes a real query against PostgreSQL', async () => {
+  const adapter = createPostgresSqlAdapter({})
+  await adapter.init()
+
+  const result = await adapter.script('SELECT 1 as test')
+  assert.equal(result.resultSets[0][0].test, '1')
+
+  await adapter.close()
 })
