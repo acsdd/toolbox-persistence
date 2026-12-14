@@ -66,33 +66,22 @@ CREATE OR REPLACE FUNCTION agent.writeoutbox(
   scope TEXT, eventkey TEXT, eventtype TEXT, payloadjson TEXT
 ) RETURNS VOID AS $$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM agent.outboxevents WHERE scope = writeoutbox.scope AND eventkey = writeoutbox.eventkey) THEN
-    INSERT INTO agent.outboxevents (scope, eventkey, eventtype, payloadjson)
-    VALUES (scope, eventkey, eventtype, payloadjson::jsonb);
-  END IF;
+  INSERT INTO agent.outboxevents (scope, eventkey, eventtype, payloadjson)
+  VALUES (writeoutbox.scope, writeoutbox.eventkey, writeoutbox.eventtype, writeoutbox.payloadjson::jsonb)
+  ON CONFLICT ON CONSTRAINT uq_outboxevents_scope_key DO NOTHING;
 END $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION agent.upsertcontext(
   scope TEXT, itemkey TEXT, category TEXT, content TEXT, metadata TEXT
 ) RETURNS TABLE (contextitemid BIGINT, created BOOLEAN) AS $$
-DECLARE
-  existing_id BIGINT;
 BEGIN
-  SELECT contextitemid INTO existing_id
-  FROM agent.contextitems
-  WHERE contextitems.scope = upsertcontext.scope AND contextitems.itemkey = upsertcontext.itemkey;
-  
-  IF existing_id IS NOT NULL THEN
-    UPDATE agent.contextitems
-    SET content = upsertcontext.content,
-        metadata = CASE WHEN metadata IS NOT NULL THEN upsertcontext.metadata::jsonb ELSE NULL END,
-        updatedutc = NOW()
-    WHERE contextitemid = existing_id;
-    RETURN QUERY SELECT existing_id, FALSE;
-  ELSE
-    INSERT INTO agent.contextitems (scope, itemkey, category, content, metadata)
-    VALUES (scope, itemkey, category, content, CASE WHEN metadata IS NOT NULL THEN metadata::jsonb ELSE NULL END)
-    RETURNING contextitems.contextitemid INTO existing_id;
-    RETURN QUERY SELECT existing_id, TRUE;
-  END IF;
+  RETURN QUERY
+  INSERT INTO agent.contextitems (scope, itemkey, category, content, metadata)
+  VALUES (upsertcontext.scope, upsertcontext.itemkey, upsertcontext.category, upsertcontext.content, upsertcontext.metadata::jsonb)
+  ON CONFLICT ON CONSTRAINT uq_contextitems_scope_key DO UPDATE SET
+    category = EXCLUDED.category,
+    content = EXCLUDED.content,
+    metadata = EXCLUDED.metadata,
+    updatedutc = NOW()
+  RETURNING agent.contextitems.contextitemid, (xmax = 0) AS created;
 END $$ LANGUAGE plpgsql;
