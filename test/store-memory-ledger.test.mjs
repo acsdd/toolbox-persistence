@@ -32,7 +32,8 @@ async function liveStore(scope) {
   const store = createPersistence({ adapter, migrate: false, scope })
   await store.init()
   return { store, adapter, async cleanup() {
-    await adapter.script(`DELETE FROM agent.contextitems WHERE scope = '${scope}'`)
+    // Embeddings live on their own table and would otherwise leak between runs.
+    await adapter.script(`DELETE FROM agent.contextitems WHERE scope = '${scope}'; DELETE FROM agent.contextembeddings WHERE scope = '${scope}'`)
     await store.close()
   } }
 }
@@ -75,6 +76,25 @@ test('context items can be written, read back, searched and deleted', async () =
     const del = await store.deleteContext({ scope: 'dp_context_read', key: 'note-1' })
     assert.equal(del.deleted, true)
     assert.equal(await store.getContext({ scope: 'dp_context_read', key: 'note-1' }), null)
+  } finally { await cleanup() }
+})
+
+test('vector search ranks by cosine similarity and reports it', async () => {
+  const { store, cleanup } = await liveStore('dp_vector_rank')
+  try {
+    // 'far' goes in first: the stub orders by item.itemkey, and table order would
+    // otherwise coincide with the correct ranking, hiding a constant ORDER BY.
+    await store.putContext({ scope: 'dp_vector_rank', key: 'far', content: 'far', category: 'fact' })
+    await store.putContext({ scope: 'dp_vector_rank', key: 'near', content: 'near', category: 'fact' })
+    await store.putContextEmbedding({ scope: 'dp_vector_rank', key: 'near', model: 'm1',
+      embedding: [1, 0, 0, 0] })
+    await store.putContextEmbedding({ scope: 'dp_vector_rank', key: 'far', model: 'm1',
+      embedding: [0, 1, 0, 0] })
+    const hits = await store.searchContextByVector({ scope: 'dp_vector_rank', model: 'm1',
+      embedding: [1, 0, 0, 0], limit: 2 })
+    assert.equal(hits[0].itemkey, 'near')
+    assert.ok(Math.abs(Number(hits[0].similarity) - 1) < 1e-6, `expected ~1, got ${hits[0].similarity}`)
+    assert.ok(Math.abs(Number(hits[1].similarity)) < 1e-6, `expected ~0, got ${hits[1].similarity}`)
   } finally { await cleanup() }
 })
 

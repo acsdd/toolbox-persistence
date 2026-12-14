@@ -52,10 +52,18 @@ test('invalid embeddings are rejected before any SQL call', async () => {
 })
 
 test('vector search sends the padded query with an optional model filter', async () => {
-  const rows = [{ ItemKey: 'fact-1', Similarity: 0.99, Model: 'smoke-model' }]
+  // Rows mirror the live searchcontextbyvector shape: lowercase columns, similarity a
+  // server-side number (or a null when the row predates ranking).
+  const rows = [
+    { itemkey: 'fact-1', similarity: 0.99, model_name: 'smoke-model' },
+    { itemkey: 'fact-2', similarity: '0.50', model_name: 'smoke-model' }
+  ]
   const adapter = fakeAdapter({ resultSets: [rows], output: {} })
   const store = await ready(adapter)
-  assert.deepEqual(await store.searchContextByVector({ embedding: [0, 1], limit: 5 }), rows)
+  assert.deepEqual(await store.searchContextByVector({ embedding: [0, 1], limit: 5 }), [
+    { itemkey: 'fact-1', similarity: 0.99, model_name: 'smoke-model' },
+    { itemkey: 'fact-2', similarity: 0.5, model_name: 'smoke-model' }
+  ])
   let { name, parameters } = adapter.calls.at(-1)
   assert.equal(name, 'agent.SearchContextByVector')
   assert.equal(parameters.Model, null)

@@ -75,7 +75,7 @@ export const TOOLS = [
   },
   {
     name: 'search_context_by_vector',
-    description: 'Cosine-similarity search over stored embeddings.',
+    description: 'Exact cosine-similarity search over stored embeddings; returns rows ranked by a similarity score in -1..1.',
     inputSchema: {
       type: 'object',
       properties: {

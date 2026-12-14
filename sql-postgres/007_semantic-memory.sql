@@ -1,9 +1,12 @@
 -- version: 007
 -- name: semantic-memory
--- PostgreSQL port: vector storage and similarity search for context items.
--- DEGRADED FUNCTIONALITY: The SQL Server vector(1024) type has no PostgreSQL equivalent.
--- Embeddings are stored as JSONB arrays. SearchContextByVector returns all embeddings for the scope
--- without computing cosine similarity in SQL; application code can compute similarity if needed.
+-- PostgreSQL port: vector storage for context items.
+-- Embeddings are stored as JSONB arrays (the SQL Server vector(1024) type has no PostgreSQL
+-- equivalent). SearchContextByVector lives in 010-vector-ranking.sql, which owns the function
+-- and computes exact cosine similarity in SQL; this migration keeps only the storage table and
+-- PutContextEmbedding. Ownership must stay in one migration: runMigrations re-applies every
+-- migration on every init, so a shape change in a later migration would make the earlier
+-- migration's CREATE OR REPLACE reject the new row type on the second sweep.
 
 CREATE TABLE IF NOT EXISTS agent.contextembeddings (
   contextitemid BIGINT PRIMARY KEY,
@@ -60,40 +63,6 @@ BEGIN
   END IF;
 END $$ LANGUAGE plpgsql;
 
--- SearchContextByVector: return all embeddings for the scope (no cosine similarity in SQL)
--- DEGRADED: Returns all matching rows without similarity ordering. Application code should
--- compute cosine similarity if ranking is needed.
--- Parameter order follows the store's positional call contract (commit 6c9e780):
--- Scope, Model, EmbeddingJson, Limit. (The 4th parameter keeps the name limit_count because
--- LIMIT is a reserved keyword; the store passes it positionally.)
--- The reorder changes the argument type sequence, so the pre-reorder overload must be dropped:
--- CREATE OR REPLACE would otherwise leave both overloads and make calls ambiguous.
-DROP FUNCTION IF EXISTS agent.searchcontextbyvector(TEXT, TEXT, INTEGER, TEXT);
-CREATE OR REPLACE FUNCTION agent.searchcontextbyvector(
-  scope TEXT, model TEXT, embeddingjson TEXT, limit_count INTEGER
-) RETURNS TABLE (itemkey TEXT, category TEXT, content TEXT, metadata JSONB,
-                model_name TEXT, dimensions INTEGER, embedding JSONB) AS $$
-BEGIN
-  -- Validate that the embedding JSON is valid
-  BEGIN
-    IF jsonb_typeof(embeddingjson::jsonb) <> 'array' THEN
-      RAISE EXCEPTION 'Embedding must be a JSON array of numbers.';
-    END IF;
-  EXCEPTION
-    WHEN OTHERS THEN
-      IF SQLERRM LIKE '%invalid input syntax%' THEN
-        RAISE EXCEPTION 'Embedding must be a JSON array of exactly 1024 numbers.';
-      END IF;
-      RAISE;
-  END;
-
-  RETURN QUERY
-  SELECT item.itemkey, item.category, item.content, item.metadata,
-         embedding.model AS model_name, embedding.dimensions, embedding.embedding
-  FROM agent.contextembeddings AS embedding
-  INNER JOIN agent.contextitems AS item ON item.contextitemid = embedding.contextitemid
-  WHERE embedding.scope = searchcontextbyvector.scope
-    AND (searchcontextbyvector.model IS NULL OR embedding.model = searchcontextbyvector.model)
-  ORDER BY item.itemkey
-  LIMIT limit_count;
-END $$ LANGUAGE plpgsql;
+-- SearchContextByVector moved to 010-vector-ranking.sql (see the header note). The stub that
+-- previously lived here is gone: it ranked by item.itemkey and computed no similarity, and
+-- leaving it here would fight 010's row type on every re-apply sweep.

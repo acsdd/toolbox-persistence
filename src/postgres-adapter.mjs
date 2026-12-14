@@ -120,7 +120,11 @@ export function executeSql(config, sql, options = {}) {
     '-p', String(config.port),
     '-U', config.user,
     '-d', config.database,
-    '--csv'
+    '--csv',
+    // Without ON_ERROR_STOP psql prints a SQL error, continues, and exits 0 — the stdin \bind
+    // path would swallow every call error (cast failures, RAISE EXCEPTION) as an empty result.
+    // With it psql exits 3 and executeSql throws from the nonzero status.
+    '-v', 'ON_ERROR_STOP=1'
   ]
   // PGCLIENTENCODING must be pinned: without it psql on Windows reads stdin in the legacy
   // codepage and the server rejects non-ASCII bytes (measured: 0x97 on an em-dash), which

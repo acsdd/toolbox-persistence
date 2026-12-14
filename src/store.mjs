@@ -486,11 +486,16 @@ export function createPersistence(options = {}) {
       const values = embeddingVector(embedding)
       const { result } = await invoke('agent.SearchContextByVector', {
         Scope: scope(itemScope),
+        Model: model ? identifier(model, 'embedding model') : null,
         EmbeddingJson: JSON.stringify(padEmbedding(values)),
-        Limit: integer(limit, 'result limit', 1, 50),
-        Model: model ? identifier(model, 'embedding model') : null
+        Limit: integer(limit, 'result limit', 1, 50)
       })
-      return result.resultSets?.[0] ?? []
+      // Parameters are positional against searchcontextbyvector(scope, model, embeddingjson,
+      // limit_count): the SQL Server RPC was name-bound, the psql call path is not.
+      return (result.resultSets?.[0] ?? []).map((row) => ({
+        ...row,
+        similarity: row.similarity === null || row.similarity === undefined ? null : Number(row.similarity)
+      }))
     },
 
     async getUsageReport({ limitKey } = {}) {
