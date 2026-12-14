@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPersistence } from '../src/store.mjs'
+import { createPostgresSqlAdapter } from '../src/postgres-adapter.mjs'
+import { runMigrations } from '../src/migrations.mjs'
 
 function fakeAdapter(responder = () => ({ resultSets: [[]], output: {} })) {
   const calls = []
@@ -23,6 +25,18 @@ async function readyStore(adapter) {
   return store
 }
 
+async function liveStore(scope) {
+  const adapter = createPostgresSqlAdapter({})
+  await adapter.init()
+  await runMigrations(adapter)
+  const store = createPersistence({ adapter, migrate: false, scope })
+  await store.init()
+  return { store, adapter, async cleanup() {
+    await adapter.script(`DELETE FROM agent.contextitems WHERE scope = '${scope}'`)
+    await store.close()
+  } }
+}
+
 test('durable context is upserted searched retrieved and deleted through SQL procedures', async () => {
   const adapter = fakeAdapter((name) => {
     if (name === 'agent.SearchContext') return { resultSets: [[{ ItemKey: 'decision/db', Content: 'Use SQL Server', Score: 1 }]], output: {} }
@@ -39,6 +53,29 @@ test('durable context is upserted searched retrieved and deleted through SQL pro
   assert.equal((await store.getContext({ key: 'decision/db' })).Content, 'Use SQL Server')
   assert.equal((await store.deleteContext({ key: 'decision/db' })).deleted, true)
   await store.close()
+})
+
+test('context items can be written, read back, searched and deleted', async () => {
+  const { store, cleanup } = await liveStore('dp_context_read')
+  try {
+    // The key-match item goes in first so its updatedutc is older: a constant-score
+    // ORDER BY would flip the ranking via the updatedutc DESC tiebreak.
+    await store.putContext({ scope: 'dp_context_read', key: 'transport-key', category: 'fact',
+      content: 'unrelated filler text' })
+    await store.putContext({ scope: 'dp_context_read', key: 'note-1', category: 'fact',
+      content: 'the transport quotes, pipes | and newlines\nmust survive', metadata: { k: 'v' } })
+    const got = await store.getContext({ scope: 'dp_context_read', key: 'note-1' })
+    assert.equal(got.content, 'the transport quotes, pipes | and newlines\nmust survive')
+    const asObject = typeof got.metadata === 'string' ? JSON.parse(got.metadata) : got.metadata
+    assert.deepEqual(asObject, { k: 'v' })
+    const hits = await store.searchContext({ scope: 'dp_context_read', query: 'transport' })
+    assert.equal(hits.length, 2)
+    assert.equal(hits[0].itemkey, 'transport-key', 'key match must outrank content match')
+    assert.equal(hits[1].itemkey, 'note-1')
+    const del = await store.deleteContext({ scope: 'dp_context_read', key: 'note-1' })
+    assert.equal(del.deleted, true)
+    assert.equal(await store.getContext({ scope: 'dp_context_read', key: 'note-1' }), null)
+  } finally { await cleanup() }
 })
 
 test('memory writes reject secret-like content before reaching SQL', async () => {
