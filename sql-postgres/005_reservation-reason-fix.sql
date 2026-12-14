@@ -47,18 +47,21 @@ BEGIN
     -- Cost is rounded up per component so a reservation never undercounts.
     v_cost := ((estimatedprompttokens * v_inputrate + 999999) / 1000000) + ((estimatedcompletiontokens * v_outputrate + 999999) / 1000000);
     v_windowend := CASE v_windowkind
-      WHEN 'minute' THEN windowstartutc + INTERVAL '1 minute'
-      WHEN 'hour' THEN windowstartutc + INTERVAL '1 hour'
-      ELSE windowstartutc + INTERVAL '1 day' END;
+      WHEN 'minute' THEN reserveusage.windowstartutc + INTERVAL '1 minute'
+      WHEN 'hour' THEN reserveusage.windowstartutc + INTERVAL '1 hour'
+      ELSE reserveusage.windowstartutc + INTERVAL '1 day' END;
 
     -- Only reservations that were granted count against the window.
-    SELECT COUNT(*), COALESCE(SUM(reservedtokens), 0)::BIGINT, COALESCE(SUM(reservedcostmicros), 0)::BIGINT
+    -- Column references are fully qualified: bare names such as reservedtokens or windowstartutc
+    -- would be ambiguous against the function parameter / RETURNS TABLE output of the same name.
+    SELECT COUNT(*), COALESCE(SUM(usereservations.reservedtokens), 0)::BIGINT, COALESCE(SUM(usereservations.reservedcostmicros), 0)::BIGINT
     INTO v_usedrequests, v_usedtokens, v_usedcost
     FROM agent.usereservations
     WHERE usereservations.scope = reserveusage.scope AND usereservations.limitkey = reserveusage.limitkey
-      AND windowstartutc >= windowstartutc AND windowstartutc < v_windowend
-      AND status IN ('reserved', 'settled')
-    FOR UPDATE;
+      AND usereservations.windowstartutc >= reserveusage.windowstartutc AND usereservations.windowstartutc < v_windowend
+      AND usereservations.status IN ('reserved', 'settled');
+    -- No FOR UPDATE here: PostgreSQL rejects row locks combined with aggregate functions, and
+    -- serialization is already guaranteed by the policy-row lock taken above.
 
     IF v_usedrequests >= v_maxrequests THEN
       v_reason := 'REQUEST_LIMIT';

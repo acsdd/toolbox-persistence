@@ -45,9 +45,16 @@ CREATE INDEX IF NOT EXISTS ix_releaseevidenceledger_scope_key
   ON agent.releaseevidenceledger (scope, evidencekey, recordedutc);
 
 -- RecordApproval: upsert into approvals and append to the ledger
+-- Parameter order follows the store's positional call contract (commit 6c9e780):
+-- ApprovalId, TaskKey, Scope, ToolName, Decision, RequestedUtc, DecidedUtc, Decider, Reason, Metadata.
+-- The reorder changes the argument type sequence, so the pre-reorder overload must be dropped:
+-- CREATE OR REPLACE would otherwise leave both overloads and make calls ambiguous.
+DROP FUNCTION IF EXISTS agent.recordapproval(
+  TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TEXT, TIMESTAMPTZ, TEXT, TEXT, TEXT
+);
 CREATE OR REPLACE FUNCTION agent.recordapproval(
-  approvalid TEXT, scope TEXT, toolname TEXT, decision TEXT,
-  requestedutc TIMESTAMPTZ, taskkey TEXT DEFAULT NULL, decidedutc TIMESTAMPTZ DEFAULT NULL,
+  approvalid TEXT, taskkey TEXT, scope TEXT, toolname TEXT, decision TEXT,
+  requestedutc TIMESTAMPTZ, decidedutc TIMESTAMPTZ DEFAULT NULL,
   decider TEXT DEFAULT NULL, reason TEXT DEFAULT NULL, metadata TEXT DEFAULT NULL
 ) RETURNS VOID AS $$
 BEGIN

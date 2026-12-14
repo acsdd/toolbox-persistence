@@ -63,8 +63,14 @@ END $$ LANGUAGE plpgsql;
 -- SearchContextByVector: return all embeddings for the scope (no cosine similarity in SQL)
 -- DEGRADED: Returns all matching rows without similarity ordering. Application code should
 -- compute cosine similarity if ranking is needed.
+-- Parameter order follows the store's positional call contract (commit 6c9e780):
+-- Scope, Model, EmbeddingJson, Limit. (The 4th parameter keeps the name limit_count because
+-- LIMIT is a reserved keyword; the store passes it positionally.)
+-- The reorder changes the argument type sequence, so the pre-reorder overload must be dropped:
+-- CREATE OR REPLACE would otherwise leave both overloads and make calls ambiguous.
+DROP FUNCTION IF EXISTS agent.searchcontextbyvector(TEXT, TEXT, INTEGER, TEXT);
 CREATE OR REPLACE FUNCTION agent.searchcontextbyvector(
-  scope TEXT, embeddingjson TEXT, limit_count INTEGER, model TEXT DEFAULT NULL
+  scope TEXT, model TEXT, embeddingjson TEXT, limit_count INTEGER
 ) RETURNS TABLE (itemkey TEXT, category TEXT, content TEXT, metadata JSONB,
                 model_name TEXT, dimensions INTEGER, embedding JSONB) AS $$
 BEGIN
@@ -87,7 +93,7 @@ BEGIN
   FROM agent.contextembeddings AS embedding
   INNER JOIN agent.contextitems AS item ON item.contextitemid = embedding.contextitemid
   WHERE embedding.scope = searchcontextbyvector.scope
-    AND (model IS NULL OR embedding.model = searchcontextbyvector.model)
+    AND (searchcontextbyvector.model IS NULL OR embedding.model = searchcontextbyvector.model)
   ORDER BY item.itemkey
   LIMIT limit_count;
 END $$ LANGUAGE plpgsql;

@@ -104,9 +104,16 @@ BEGIN
 END $$ LANGUAGE plpgsql;
 
 -- RecordApproval: upsert an approval (decided approvals are final)
+-- Parameter order follows the store's positional call contract (commit 6c9e780):
+-- ApprovalId, TaskKey, Scope, ToolName, Decision, RequestedUtc, DecidedUtc, Decider, Reason, Metadata.
+-- The reorder changes the argument type sequence, so the pre-reorder overload must be dropped:
+-- CREATE OR REPLACE would otherwise leave both overloads and make calls ambiguous.
+DROP FUNCTION IF EXISTS agent.recordapproval(
+  TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TEXT, TIMESTAMPTZ, TEXT, TEXT, TEXT
+);
 CREATE OR REPLACE FUNCTION agent.recordapproval(
-  approvalid TEXT, scope TEXT, toolname TEXT, decision TEXT,
-  requestedutc TIMESTAMPTZ, taskkey TEXT DEFAULT NULL, decidedutc TIMESTAMPTZ DEFAULT NULL,
+  approvalid TEXT, taskkey TEXT, scope TEXT, toolname TEXT, decision TEXT,
+  requestedutc TIMESTAMPTZ, decidedutc TIMESTAMPTZ DEFAULT NULL,
   decider TEXT DEFAULT NULL, reason TEXT DEFAULT NULL, metadata TEXT DEFAULT NULL
 ) RETURNS VOID AS $$
 BEGIN
@@ -164,12 +171,14 @@ CREATE OR REPLACE FUNCTION agent.claimoutbox(
                 attempts INTEGER, lasterrorcode TEXT, leaseuntilutc TIMESTAMPTZ) AS $$
 BEGIN
   RETURN QUERY
+  -- Column references are qualified: bare eventid and leaseuntilutc would be ambiguous
+  -- against the RETURNS TABLE output columns of the same name.
   WITH claimable AS (
-    SELECT eventid
+    SELECT outboxevents.eventid
     FROM agent.outboxevents
-    WHERE (status = 'pending' AND availableutc <= NOW())
-       OR (status = 'processing' AND leaseuntilutc <= NOW())
-    ORDER BY availableutc, eventid
+    WHERE (outboxevents.status = 'pending' AND outboxevents.availableutc <= NOW())
+       OR (outboxevents.status = 'processing' AND outboxevents.leaseuntilutc <= NOW())
+    ORDER BY outboxevents.availableutc, outboxevents.eventid
     LIMIT batchsize
     FOR UPDATE SKIP LOCKED
   )

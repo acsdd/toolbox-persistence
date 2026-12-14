@@ -42,8 +42,17 @@ CREATE OR REPLACE FUNCTION agent.getusagereport(
                 reservedcostmicros BIGINT, effectivecostmicros BIGINT, unsettledrequests BIGINT,
                 lastattemptutc TIMESTAMPTZ) AS $$
 BEGIN
+  -- The view exposes SUM(BIGINT) aggregates as NUMERIC, so the affected columns need explicit
+  -- ::BIGINT casts to match the RETURNS TABLE declaration. Columns are listed explicitly and
+  -- qualified (SELECT ur.* would silently pass NUMERIC through and fail at RETURN QUERY).
   RETURN QUERY
-  SELECT ur.* FROM agent.usagereport AS ur
+  SELECT ur.scope, ur.limitkey, ur.windowkind, ur.maxrequests, ur.maxtokens, ur.maxcostmicros,
+         ur.enabled, ur.attempts, ur.grantedrequests, ur.refusedrequests, ur.requestlimitrefusals,
+         ur.tokenlimitrefusals, ur.costlimitrefusals,
+         ur.reservedtokens::BIGINT, ur.reportedtokens::BIGINT, ur.reservedcostmicros::BIGINT,
+         ur.effectivecostmicros::BIGINT,
+         ur.unsettledrequests, ur.lastattemptutc
+  FROM agent.usagereport AS ur
   WHERE p_limitkey IS NULL OR ur.limitkey = p_limitkey
   ORDER BY ur.scope, ur.limitkey;
 END $$ LANGUAGE plpgsql;
