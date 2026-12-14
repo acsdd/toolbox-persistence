@@ -1,5 +1,4 @@
 import { spawnSync } from 'node:child_process'
-import { join } from 'node:path'
 
 const DEFAULT_PSQL = 'C:/GIT/toolbox-apps/vendor/postgresql/bin/psql.exe'
 
@@ -37,53 +36,52 @@ export function mapProcedureName(name) {
   return clean
 }
 
-export function parseCsvOutput(output, columns = []) {
-  if (!output.trim()) return []
+// RFC 4180 field reader: doubled quotes inside a quoted field stay literal quotes, delimiters
+// and newlines inside quotes do not split records. psql --csv emits exactly this dialect.
+export function parseCsvRecords(text) {
+  const records = []
+  let field = ''
+  let record = []
+  let inQuotes = false
+  let started = false
 
-  const lines = output.trim().split('\n')
-  return lines.map(line => {
-    const values = []
-    let current = ''
-    let inQuotes = false
-
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i]
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]
+    if (inQuotes) {
       if (char === '"') {
-        inQuotes = !inQuotes
-      } else if (char === '|' && !inQuotes) {
-        values.push(current)
-        current = ''
+        if (text[i + 1] === '"') { field += '"'; i++ } else { inQuotes = false }
       } else {
-        current += char
+        field += char
       }
+      continue
     }
-    values.push(current)
-
-    if (columns.length === 0) return values
-    const row = {}
-    columns.forEach((col, idx) => {
-      row[col] = values[idx] || null
-    })
-    return row
-  })
+    if (char === '"') { inQuotes = true; started = true }
+    else if (char === ',') { record.push(field); field = ''; started = true }
+    else if (char === '\r') { /* handled with the following newline */ }
+    else if (char === '\n') { record.push(field); field = ''; records.push(record); record = []; started = false }
+    else { field += char; started = true }
+  }
+  if (started || field !== '') { record.push(field); records.push(record) }
+  return records.filter((row) => row.length > 1 || row[0] !== '')
 }
 
-export function executeSql(config, sql) {
+export function encodeJsonRowQuery(sql) {
+  return `SELECT row_to_json(q)::text AS j FROM (${sql}) q`
+}
+
+export function executeSql(config, sql, options = {}) {
+  const exec = options.execImpl ?? spawnSync
+  const jsonWrap = options.jsonWrap !== false
   const args = [
     '-h', config.host,
     '-p', String(config.port),
     '-U', config.user,
     '-d', config.database,
-    '--csv', '-A', '-F', '|',
-    '-c', sql
+    '--csv',
+    '-c', jsonWrap ? encodeJsonRowQuery(sql) : sql
   ]
 
-  const result = spawnSync(config.psqlPath, args, {
-    encoding: 'utf8',
-    timeout: 30000,
-    windowsHide: true
-  })
-
+  const result = exec(config.psqlPath, args, { encoding: 'utf8', timeout: 30000, windowsHide: true })
   if (result.error) {
     throw new Error(`psql execution failed: ${result.error.message}`)
   }
@@ -92,25 +90,24 @@ export function executeSql(config, sql) {
     throw new Error(`psql error (exit ${result.status}): ${result.stderr}`)
   }
 
-  const lines = result.stdout.replace(/\r\n/g, '\n').trim().split('\n')
-  if (lines.length === 0 || !lines[0].trim()) {
-    return { resultSets: [[]], output: {} }
-  }
+  // DDL and multi-statement scripts are not sub-selectable; their result shape is not read.
+  if (!jsonWrap) return { resultSets: [[]], output: {} }
 
-  // First line is column headers in CSV mode
-  const columns = lines[0].split('|')
-
-  // Filter out footer lines like "(1 row)" or "(0 rows)"
-  const dataLines = lines.slice(1).filter(line => !/^\(\d+ rows?\)$/.test(line.trim()))
-
-  const rows = parseCsvOutput(dataLines.join('\n'), columns)
+  const records = parseCsvRecords(result.stdout.replace(/\r\n/g, '\n'))
+  const data = records.slice(1)
+    .filter((row) => !/^\(\d+ rows?\)$/.test(row[0] ?? ''))
+    .filter((row) => (row[0] ?? '').trim() !== '')
+  const rows = data.map((row) => JSON.parse(row[0]))
   // Ruling 1 output bridge: `output` mirrors the old SQL adapter contract and carries the
   // first row of the first result set as an object ({} when the query returned no rows).
+  // Server-side JSON rows give native types: numbers stay numbers, booleans stay booleans,
+  // JSONB columns arrive as nested objects.
   return { resultSets: [rows], output: rows.length > 0 ? rows[0] : {} }
 }
 
 export function createPostgresSqlAdapter(config = {}) {
   const settings = normalizePostgresConfig(config)
+  const execImpl = config.execImpl
   let closed = false
 
   async function init() {
@@ -125,7 +122,7 @@ export function createPostgresSqlAdapter(config = {}) {
     // SELECT * FROM expands RETURNS TABLE functions into their declared columns; scalar and
     // void functions still yield a single column named after the function.
     const sql = `SELECT * FROM ${funcName}(${params})`
-    return executeSql(settings, sql)
+    return executeSql(settings, sql, { execImpl })
   }
 
   async function script(sql) {
@@ -133,7 +130,10 @@ export function createPostgresSqlAdapter(config = {}) {
     if (typeof sql !== 'string' || !sql.trim()) {
       throw new Error('SQL script must not be empty')
     }
-    return executeSql(settings, sql)
+    // DDL and DML run raw (not sub-selectable). A single-statement SELECT or WITH read —
+    // runMigrations reads the checksum ledger through script() — wraps like call() so rows parse.
+    const wrapped = /^\s*(SELECT|WITH)\b/i.test(sql) && !sql.slice(0, -1).includes(';')
+    return executeSql(settings, sql, { jsonWrap: wrapped, execImpl })
   }
 
   async function close() {
@@ -143,7 +143,7 @@ export function createPostgresSqlAdapter(config = {}) {
   function status() {
     return {
       available: !closed,
-      transport: 'psql-per-query',
+      transport: 'psql-per-query-jsonrows',
       host: settings.host,
       database: settings.database
     }

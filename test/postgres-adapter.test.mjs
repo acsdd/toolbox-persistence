@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createPostgresSqlAdapter, escapeSqlValue, executeSql, mapProcedureName, normalizePostgresConfig, parseCsvOutput } from '../src/postgres-adapter.mjs'
+import { createPostgresSqlAdapter, encodeJsonRowQuery, escapeSqlValue, executeSql, mapProcedureName, normalizePostgresConfig, parseCsvRecords } from '../src/postgres-adapter.mjs'
+import { HEADER_ONLY_OUTPUT, JSON_ROW_OUTPUT } from './fixtures/psql-csv.mjs'
 
 test('normalizePostgresConfig defaults to loopback PostgreSQL', () => {
   const config = normalizePostgresConfig({})
@@ -52,32 +53,79 @@ test('mapProcedureName rejects invalid names', () => {
   assert.throws(() => mapProcedureName(''), /invalid procedure/i)
 })
 
-test('parseCsvOutput handles simple rows', () => {
-  const output = '1|Alice|30\n2|Bob|25\n'
-  const rows = parseCsvOutput(output, ['id', 'name', 'age'])
-  assert.equal(rows.length, 2)
-  assert.deepEqual(rows[0], { id: '1', name: 'Alice', age: '30' })
-  assert.deepEqual(rows[1], { id: '2', name: 'Bob', age: '25' })
+test('parseCsvRecords unquotes doubled quotes and keeps delimiter characters', () => {
+  const records = parseCsvRecords('j\n"{""k"":""v""}"\n')
+  assert.deepEqual(records, [['j'], ['{"k":"v"}']])
 })
 
-test('parseCsvOutput handles empty output', () => {
-  const rows = parseCsvOutput('', ['id'])
-  assert.deepEqual(rows, [])
+test('parseCsvRecords carries a JSON row containing a pipe and an escaped newline', () => {
+  const records = parseCsvRecords('j\n"{""content"":""l1\\nl2 x|y""}"\n')
+  assert.deepEqual(records, [['j'], ['{"content":"l1\\nl2 x|y"}']])
+  assert.deepEqual(JSON.parse(records[1][0]), { content: 'l1\nl2 x|y' })
 })
 
-test('parseCsvOutput handles quoted values with pipes', () => {
-  const output = '"1"|"Alice|Bob"|30\n'
-  const rows = parseCsvOutput(output, ['id', 'name', 'age'])
-  assert.equal(rows.length, 1)
-  assert.equal(rows[0].name, 'Alice|Bob')
+// The parser is a general RFC 4180 reader: a header-only stream still yields the header record.
+// Dropping it is executeSql's slice(1), asserted at the adapter level in the next test.
+test('parseCsvRecords returns the header record for a header-only stream', () => {
+  assert.deepEqual(parseCsvRecords(HEADER_ONLY_OUTPUT), [['j']])
 })
 
-test('executeSql spawns psql and returns resultSets', () => {
+test('parseCsvRecords handles an empty command output', () => {
+  assert.deepEqual(parseCsvRecords(''), [])
+})
+
+test('parseCsvRecords parses the recorded psql JSON row shape byte-exactly', () => {
+  const records = parseCsvRecords(JSON_ROW_OUTPUT)
+  assert.equal(records.length, 2)
+  const row = JSON.parse(records[1][0])
+  assert.deepEqual(row.metadata, { k: 'v' })
+  assert.equal(row.content, 'l1\nl2 "q" x|y')
+  assert.equal(row.itemkey, 7)
+})
+
+test('encodeJsonRowQuery wraps a query in row_to_json', () => {
+  assert.equal(encodeJsonRowQuery('SELECT 1'), 'SELECT row_to_json(q)::text AS j FROM (SELECT 1) q')
+})
+
+test('executeSql spawns psql and throws on connection failure', () => {
   const config = normalizePostgresConfig({ port: 59999 })
-  // This will fail because psql can't connect on that port, but we're testing the structure
   assert.throws(() => {
     executeSql(config, 'SELECT 1')
-  }, /psql|ENOENT|spawn/i)
+  }, /psql/i)
+})
+
+test('executeSql parses the wrapped path through execImpl without a server', () => {
+  const seen = []
+  const execImpl = (command, args, options) => {
+    seen.push({ command, args, options })
+    return { status: 0, stdout: JSON_ROW_OUTPUT, stderr: '' }
+  }
+  const result = executeSql(normalizePostgresConfig({}), 'SELECT 1', { execImpl })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].command, 'C:/GIT/toolbox-apps/vendor/postgresql/bin/psql.exe')
+  assert.match(seen[0].args[seen[0].args.length - 1], /row_to_json/)
+  assert.equal(seen[0].options.timeout, 30000)
+  assert.equal(result.output.itemkey, 7)
+  assert.equal(result.output.content, 'l1\nl2 "q" x|y')
+  assert.equal(result.resultSets.length, 1)
+})
+
+test('executeSql returns an empty result set for a header-only stream', () => {
+  const execImpl = () => ({ status: 0, stdout: HEADER_ONLY_OUTPUT, stderr: '' })
+  const result = executeSql(normalizePostgresConfig({}), 'SELECT 1', { execImpl })
+  assert.deepEqual(result.resultSets, [[]])
+  assert.deepEqual(result.output, {})
+})
+
+test('executeSql sends scripts raw when jsonWrap is false', () => {
+  const seen = []
+  const execImpl = (command, args) => {
+    seen.push(args)
+    return { status: 0, stdout: '', stderr: '' }
+  }
+  const result = executeSql(normalizePostgresConfig({}), 'CREATE TABLE t (id int)', { execImpl, jsonWrap: false })
+  assert.equal(seen[0][seen[0].length - 1], 'CREATE TABLE t (id int)')
+  assert.deepEqual(result, { resultSets: [[]], output: {} })
 })
 
 test('createPostgresSqlAdapter returns expected interface', () => {
@@ -94,15 +142,39 @@ test('adapter.status returns connection info', () => {
   const status = adapter.status()
   assert.equal(status.host, 'localhost')
   assert.equal(status.database, 'testdb')
-  assert.equal(status.transport, 'psql-per-query')
+  assert.equal(status.transport, 'psql-per-query-jsonrows')
 })
 
-test('adapter executes a real query against PostgreSQL', async () => {
+test('adapter.call threads execImpl into executeSql', async () => {
+  const seen = []
+  const execImpl = (command, args, options) => {
+    seen.push({ command, args, options })
+    return { status: 0, stdout: 'j\n"{""created"":true}"\n', stderr: '' }
+  }
+  const adapter = createPostgresSqlAdapter({ execImpl })
+  const result = await adapter.call('[agent].[UpsertContext]', { Scope: 's' })
+  assert.equal(seen.length, 1)
+  assert.match(seen[0].args[seen[0].args.length - 1], /agent\.upsertcontext\('s'\)/)
+  assert.deepEqual(result.output, { created: true })
+})
+
+// Live server required; the wrapped path is what call() uses and is the D1 regression proof.
+test('a value with quotes, pipes and newlines survives one wrapped round trip', () => {
+  const nasty = 'line1\nline2 "quoted" a|b {"k":"v"}'
+  const sql = `SELECT ${escapeSqlValue(nasty)}::text AS content`
+  const result = executeSql(normalizePostgresConfig({}), sql)
+  assert.equal(result.output.content, nasty)
+})
+
+test('adapter parses wrapped SELECT reads and sends DDL raw through script', async () => {
   const adapter = createPostgresSqlAdapter({})
   await adapter.init()
 
   const result = await adapter.script('SELECT 1 as test')
-  assert.equal(result.resultSets[0][0].test, '1')
+  assert.equal(result.resultSets[0][0].test, 1)
+
+  await adapter.script('CREATE SCHEMA IF NOT EXISTS dp_probe_schema')
+  await adapter.script('DROP SCHEMA dp_probe_schema')
 
   await adapter.close()
 })
