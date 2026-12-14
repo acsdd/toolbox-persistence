@@ -1,6 +1,6 @@
 // E2E verification against a running facade (default http://127.0.0.1:8200).
 // Proves: health, MCP handshake, tool catalog, REST routing, and — when the
-// store is ready — a full memory/task/outbox round-trip through SQL Server.
+// store is ready — a full memory/task/outbox round-trip through the PostgreSQL store.
 const PORT = Number(process.env.FACADE_PORT || 8200);
 const BASE = `http://127.0.0.1:${PORT}`;
 let failures = 0;
@@ -44,7 +44,7 @@ const list = await rpc('tools/list');
 const toolNames = list.result?.tools?.map((t) => t.name) ?? [];
 const expected = ['put_context', 'search_context', 'get_context', 'delete_context', 'put_context_embedding',
   'search_context_by_vector', 'start_task', 'checkpoint_task', 'record_approval', 'enqueue_outbox',
-  'claim_outbox', 'complete_outbox', 'fail_outbox', 'facade_status'];
+  'claim_outbox', 'complete_outbox', 'fail_outbox', 'verify_ledger', 'facade_status'];
 check('tool catalog complete', expected.every((n) => toolNames.includes(n)), `${toolNames.length} tools`);
 const toolsRest = await rest('/api/tools');
 check('REST /api/tools mirrors catalog', toolsRest.status === 200 && toolsRest.body?.length === expected.length);
@@ -98,8 +98,8 @@ if (!ready) {
   const claimed = Array.isArray(claimJson) ? claimJson : (claimJson?.events ?? claimJson?.rows ?? []);
   const mine = claimed.find?.((e) => JSON.stringify(e).includes(uniq));
   check('claim_outbox sees event', Boolean(mine), `${Array.isArray(claimed) ? claimed.length : '?'} claimed`);
-  if (mine?.EventId ?? mine?.eventId) {
-    const eventId = mine.EventId ?? mine.eventId;
+  if (mine?.eventid ?? mine?.eventId ?? mine?.EventId) {
+    const eventId = mine.eventid ?? mine.eventId ?? mine.EventId;
     const done = await rpc('tools/call', { name: 'complete_outbox', arguments: { eventId, owner } });
     check('complete_outbox ok', !done.result?.isError);
   } else {

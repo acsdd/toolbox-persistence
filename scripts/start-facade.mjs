@@ -1,6 +1,8 @@
 // Start the toolbox-persistence facade (HTTP + MCP on loopback).
-// Env: FACADE_PORT (8200), FACADE_SQL_SERVER (localhost), FACADE_SQL_DATABASE (ToolboxContext),
-//      FACADE_SCOPE (local/toolbox-facade), FACADE_APP, FACADE_VERSION.
+// Env: FACADE_PORT (8200), FACADE_SCOPE (local/toolbox-facade), FACADE_APP, FACADE_VERSION.
+// The store uses the vendored PostgreSQL defaults (127.0.0.1:5432, database toolboxcontext,
+// user vrm, vendored psql); the postgres-adapter option keys (FACADE-style sql overrides:
+// host/port/database/user/psqlPath) can be added later if a non-default engine is wanted.
 // If SQL is unreachable at boot the facade still serves (status reports ready:false)
 // and retries store.init() every 30s until it succeeds.
 import { createPersistence } from '../src/store.mjs';
@@ -13,10 +15,6 @@ const store = createPersistence({
   app: process.env.FACADE_APP || 'toolbox-facade',
   version: process.env.FACADE_VERSION || '0.1.0',
   scope: process.env.FACADE_SCOPE || 'local/toolbox-facade',
-  sql: {
-    server: process.env.FACADE_SQL_SERVER || 'localhost',
-    database: process.env.FACADE_SQL_DATABASE || 'ToolboxContext',
-  },
 });
 
 let retryTimer = null;
