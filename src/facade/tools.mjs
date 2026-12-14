@@ -139,6 +139,15 @@ export const TOOLS = [
     run: (store, args) => store.recordApproval(args),
   },
   {
+    name: 'verify_ledger',
+    description: 'Recompute both ledger hash chains and report whether every entry still verifies.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+    run: (store) => store.verifyLedger(),
+  },
+  {
     name: 'enqueue_outbox',
     description: 'Enqueue an event for at-least-once delivery.',
     inputSchema: {

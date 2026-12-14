@@ -98,6 +98,30 @@ test('vector search ranks by cosine similarity and reports it', async () => {
   } finally { await cleanup() }
 })
 
+test('the ledger reports tampering with a row', async () => {
+  const { store, adapter, cleanup } = await liveStore('dp_ledger_chain')
+  try {
+    await store.recordApproval({
+      approvalId: 'a-1', tool: 'x', decision: 'approved',
+      requestedUtc: '2026-12-14T12:00:00.000Z', decider: 'tester',
+      decidedUtc: '2026-12-14T12:00:05.000Z', reason: 'fixture'
+    })
+    await store.recordReleaseEvidence({
+      evidenceKey: 'ev-1', app: 'test-app', version: '1.0.0', environment: 'local',
+      contractDigest: 'c'.repeat(64), status: 'verified',
+      testSummary: { pass: 1 }, compatibility: [], artifactHashes: { bundle: 'd'.repeat(64) }
+    })
+    assert.equal((await store.verifyLedger()).ok, true)
+    await adapter.script("UPDATE agent.approvalledger SET decision = 'denied' WHERE approvalid = 'a-1'")
+    const after = await store.verifyLedger()
+    assert.equal(after.ok, false)
+    assert.ok(after.tables.some((row) => row.brokenat !== null))
+  } finally {
+    await adapter.script("DELETE FROM agent.approvalledger WHERE approvalid = 'a-1'; DELETE FROM agent.releaseevidenceledger WHERE evidencekey = 'ev-1'")
+    await cleanup()
+  }
+})
+
 test('memory writes reject secret-like content before reaching SQL', async () => {
   const adapter = fakeAdapter()
   const store = await readyStore(adapter)

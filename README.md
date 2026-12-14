@@ -60,11 +60,9 @@ Files live in `sql/` and are applied in order, one transaction per file, recorde
 
 ## Ledger verification
 
-```bat
-sqlcmd -S localhost -d ToolboxContext -E -C -b -i scripts\enable-ledger-verification.sql
-```
+The approval and release-evidence ledgers are hash-chained at write time. Each row's `entryhash` is `sha256(prevhash || '|' || table || '|' || payload)`, where the payload is the row as jsonb minus the two hash columns and `prevhash` is the previous row's digest — all zeros (`000…0`) for the first entry. The digests are computed inside `agent.recordapproval` and `agent.recordreleaseevidence` (migration 012), so a writer cannot append without carrying the chain, and unique indexes on `prevhash` turn a concurrent fork into a constraint violation.
 
-Step 1 enables `ALLOW_SNAPSHOT_ISOLATION` (required by `sp_verify_database_ledger` and harmless for existing readers). Step 2 recomputes the hash-chain blocks and table digests. Both steps are safe to repeat.
+Verification runs through `agent.verifyledger('approvalledger')` / `agent.verifyledger('releaseevidenceledger')`, exposed as `store.verifyLedger()` and the `verify_ledger` facade tool. It recomputes both chains and reports `brokenat` — the entry id of the first row whose stored digest no longer matches — catching in-place edits and deletions, including a deleted middle row. One honest limit: a writer with database access who rewrites a row and re-chains every row after it defeats the chain; it proves internal consistency, not immunity to a full rewrite.
 
 ## Rehearsal on a second instance
 

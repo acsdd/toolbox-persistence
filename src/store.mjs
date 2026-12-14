@@ -322,11 +322,11 @@ export function createPersistence(options = {}) {
       if (state !== 'requested' && (!decider || !decidedUtc)) throw new Error('A decided approval requires a decider and decision time')
       const outcome = await invoke('agent.RecordApproval', {
         ApprovalId: identifier(approvalId, 'approval id'),
+        TaskKey: taskKey ? identifier(taskKey, 'task key') : null,
         Scope: scope(),
         ToolName: identifier(tool, 'tool name'),
         Decision: state,
         RequestedUtc: utc(requestedUtc, 'request time'),
-        TaskKey: taskKey ? identifier(taskKey, 'task key') : null,
         DecidedUtc: decidedUtc ? utc(decidedUtc, 'decision time') : null,
         Decider: decider ? identifier(decider, 'decider') : null,
         Reason: reason ? safeSummary(reason, 1_000) : null,
@@ -511,6 +511,24 @@ export function createPersistence(options = {}) {
         OutboxRetentionDays: integer(outboxRetentionDays, 'outbox retention days', 0, 3650)
       })
       return { purgedRows: integer(result.output?.runmaintenance ?? 0, 'purged rows') }
+    },
+
+    // Recomputes both ledger chains at read time and reports the first entry id whose stored digest
+    // no longer matches (null when the table verifies). Best effort is deliberately NOT used: a
+    // verification call that silently degrades would look exactly like a clean ledger.
+    async verifyLedger() {
+      const tables = []
+      for (const table of ['approvalledger', 'releaseevidenceledger']) {
+        const { result } = await invoke('agent.VerifyLedger', { TableName: table })
+        const row = result.resultSets?.[0]?.[0] ?? {}
+        tables.push({
+          tablename: row.tablename ?? table,
+          rowcount: Number(row.rowcount ?? 0),
+          brokenat: row.brokenat === null || row.brokenat === undefined ? null : Number(row.brokenat),
+          verified: row.verified === true
+        })
+      }
+      return { tables, ok: tables.every((entry) => entry.verified) }
     },
 
     status() {
